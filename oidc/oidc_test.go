@@ -38,7 +38,7 @@ func setup(t *testing.T) (*issuer, *Client, *clock, Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	is := &issuer{x}
+	is := &issuer{testProvider: x}
 	ck := &clock{t: time.Unix(1_800_000_000, 0)}
 	c := New(Options{Transport: is, Now: ck.now})
 	cfg := Config{Issuer: testIssuerURL, ClientID: "test-client", Scopes: []string{"openid"}, ClockSkew: 60 * time.Second, RedirectURL: "https://client.example/callback"}

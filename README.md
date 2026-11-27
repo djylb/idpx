@@ -112,6 +112,7 @@ indicates a key set served within the grace period.
 Create a `Dir` for each directory and share it across requests. The default
 schema is Active Directory. Use `SchemaOpenLDAP` for OpenLDAP presets or
 `SchemaCustom` for explicit attributes and filters.
+Use named fields when constructing an `ldap.Config`, as in this example.
 
 ```go
 dir, err := ldap.New(ldap.Config{

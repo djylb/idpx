@@ -20,10 +20,9 @@ linters:
       require-specific: true
   exclusions:
     rules:
-      # Public types keep their fields in semantic order.
+      # Preserve field order when only GC pointer bytes can be reduced.
       - linters: [govet]
-        text: '^fieldalignment:'
-        source: '^type [A-Z][A-Za-z0-9_]* struct'
+        text: '^fieldalignment: (struct with [0-9]+ pointer bytes|.* has [0-9]+ leading bytes of pointer data)'
       # Tests construct protocol fixtures, including special TLS and socket cases.
       - path: '_test\.go$'
         linters: [gosec]

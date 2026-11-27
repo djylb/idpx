@@ -110,12 +110,12 @@ func (c *Client) initialize() error {
 			value *time.Duration
 			def   time.Duration
 		}{
-			{&o.Timeout, DefaultTimeout},
-			{&o.DiscoveryTTL, DefaultDiscoveryTTL},
-			{&o.JWKSMinTTL, DefaultJWKSMinTTL},
-			{&o.JWKSMaxTTL, DefaultJWKSMaxTTL},
-			{&o.RefreshGap, DefaultRefreshGap},
-			{&o.StaleGrace, DefaultStaleGrace},
+			{value: &o.Timeout, def: DefaultTimeout},
+			{value: &o.DiscoveryTTL, def: DefaultDiscoveryTTL},
+			{value: &o.JWKSMinTTL, def: DefaultJWKSMinTTL},
+			{value: &o.JWKSMaxTTL, def: DefaultJWKSMaxTTL},
+			{value: &o.RefreshGap, def: DefaultRefreshGap},
+			{value: &o.StaleGrace, def: DefaultStaleGrace},
 		} {
 			if *d.value < 0 {
 				c.initErr = fmt.Errorf("%w: durations must be nonnegative", ErrConfig)

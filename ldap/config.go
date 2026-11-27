@@ -73,7 +73,6 @@ type Options struct {
 // value of the remaining fields uses secure transport and schema defaults.
 type Config struct {
 	URL        string
-	Plaintext  bool   // Applies to ldap://. Requires Options.ValidateEndpoint.
 	CAPEM      string // Empty uses the system trust store.
 	ServerName string // Empty uses the host in URL.
 
@@ -84,7 +83,6 @@ type Config struct {
 	UserFilter   string
 	LoginAttr    string
 	IDAttr       string
-	BinaryID     bool // Encodes IDAttr values as hex. Implicit for objectGUID.
 	EmailAttr    string
 	ActiveFilter string
 
@@ -93,7 +91,10 @@ type Config struct {
 	GroupFilter string
 
 	ChangeAttr string // Zero uses whenChanged for AD and modifyTimestamp otherwise.
-	PageSize   uint32 // Zero uses 500.
+
+	PageSize  uint32 // Zero uses 500.
+	Plaintext bool   // Applies to ldap://. Requires Options.ValidateEndpoint.
+	BinaryID  bool   // Encodes IDAttr values as hex. Implicit for objectGUID.
 }
 
 // Effective fills in the defaults for a copy of c.
