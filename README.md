@@ -1,11 +1,13 @@
 # idpx
 
-Go clients for OpenID Connect providers and LDAP directories. Requires Go 1.26.0 or later.
+Go clients for OpenID Connect providers and LDAP directories, and an in-memory
+device authorization broker. Requires Go 1.26.0 or later.
 
 | Package | Contents |
 | --- | --- |
 | `github.com/djylb/idpx/oidc` | Discovery, cached signing keys, authorization code with PKCE, ID tokens, UserInfo and back-channel logout |
 | `github.com/djylb/idpx/ldap` | StartTLS and LDAPS, simple binds, user and group lookups, paged directory reads |
+| `github.com/djylb/idpx/devicegrant` | Short-code device authorization with approval from a second terminal and one-time grant collection |
 
 The application supplies trusted provider configuration, selects network policy,
 manages sessions and stores any directory synchronization state.
@@ -15,6 +17,7 @@ manages sessions and stores any directory synchronization state.
 ```sh
 go get github.com/djylb/idpx/oidc
 go get github.com/djylb/idpx/ldap
+go get github.com/djylb/idpx/devicegrant
 ```
 
 ## OpenID Connect
@@ -183,9 +186,91 @@ return conn.BindUser(ctx, entry.DN, password)
   (`SearchResultReference`). Search errors returned in the final LDAP result
   still apply.
 
+## Device authorization
+
+A `devicegrant.Broker` pairs a human-readable short code with a private
+device code, waits for an authenticated user's decision, and lets the device
+collect the grant once. It runs in memory in one process. Requests and grants
+can be application-defined Go types.
+
+```go
+b := devicegrant.New[string, string](devicegrant.Config{})
+codes, err := b.Start("workstation")
+if err != nil {
+    return err
+}
+
+// Display codes.UserCode. Keep codes.DeviceCode private for polling.
+// On the approval page, show the request to an authenticated user.
+request, ok := b.Lookup(codes.UserCode)
+if !ok {
+    return devicegrant.ErrNotPending
+}
+showForConfirmation(request.Value, request.ExpiresAt)
+
+// After confirmation, authorize this request and issue its grant.
+if err := b.Approve(codes.UserCode, func(current devicegrant.Request[string]) (string, error) {
+    return authorizeAndIssue(current.Value)
+}); err != nil {
+    return err
+}
+
+// On the device, poll through the application's transport.
+reply := b.Poll(codes.DeviceCode)
+if reply.Status == devicegrant.Approved {
+    use(reply.Grant)
+}
+```
+
+The display, authorization, transport and grant handling belong to the
+application. Keep both codes and grants out of logs. Rate-limit public start
+and approval endpoints and authenticate the approver before allowing lookup
+or decision.
+
+- `New[R, G](Config{})` creates a broker. Defaults are a ten-minute
+  lifetime, five-second minimum polling interval, 1024 outstanding requests,
+  system clock and cryptographic randomness. Supply `Clock` (a
+  `timeshim.Clock`) and `Rand` for deterministic tests. `SetLimit(n)`
+  replaces `Config.Limit` at run time. Lowering it never evicts a request;
+  new ones are refused until occupancy falls below it.
+- `Start(request)` returns a private 32-byte code encoded as unpadded
+  base64url and an eight-letter short code. On reaching the limit it returns
+  `ErrFull`. A failing random reader returns its error. `MaxAttempts` bounds
+  retries on collisions or rejected samples (default eight); exhaustion
+  returns `ErrEntropy`.
+- `Lookup(userCode)` returns the request, creation and expiry times, and
+  whether the request is pending. Input ignores ASCII case, spaces and hyphens.
+- `Approve(userCode, mint)` and `Deny(userCode)` serialize decisions for that
+  request. A mint error passes back to the approver and leaves the request
+  available for retry until expiry. Missing and already decided requests
+  return `ErrNotPending`. Other requests can proceed during minting.
+- `Poll(deviceCode)` returns a `Reply` with the status, original request and
+  grant. A first poll can be immediate. Every pending poll restarts the
+  interval; an early poll yields `SlowDown`. Approval or denial is
+  immediately collectable, once. Unknown, expired and consumed codes all
+  return `Expired`: a collected entry is removed at once, and the device
+  starts over in every case.
+- `Active()` prunes expired entries and reports live occupancy without
+  exposing payloads. Operations reclaim expired entries as they run. A host
+  that stays idle can call `Active` periodically. The broker starts no
+  goroutines or timers. Restarting the process ends all outstanding sessions.
+- `Wait(ctx, poll, WaitOptions{Interval, Clock})` drives the device. It waits
+  before the first poll and adds five seconds after each `SlowDown`. Zero
+  options use a five-second interval and the system clock; give the context a
+  deadline. It returns the approved grant, a context or transport error, or
+  `ErrDenied`, `ErrExpired` or `ErrStatus` for a denial, expiry or
+  unrecognized reply.
+
+A mint callback may operate on other requests. Reentering an operation on the
+same request waits for the callback to finish. The deadline applies to
+collection even if minting started just before expiry. Arrange for external
+credentials to have their own lifetime. Request and grant values are shallow
+copies; synchronize access to shared data.
+
 ## Errors
 
-Use `errors.Is` with each package's sentinel values. The same names in
+Use `errors.Is` with each package's sentinel values. The `devicegrant`
+sentinels are described in its section above. The same names in
 different packages have the same category and distinct sentinel values.
 
 | Sentinel | Package | Meaning |
@@ -215,6 +300,8 @@ reports `ErrConfig` on connect. Operations on a closed LDAP `Conn` report
   StartTLS, binds, search and paging controls.
 - [asn1-ber](https://github.com/go-asn1-ber/asn1-ber) is also used directly
   by the LDAP test peer to encode and inspect protocol messages.
+- [timeshim](https://github.com/djylb/timeshim) supplies the injectable
+  clock used by `devicegrant`.
 
 ## Verification
 
