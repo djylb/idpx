@@ -1,0 +1,36 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - exhaustive
+    - gocritic
+    - gosec
+    - noctx
+    - nolintlint
+    - revive
+    - unconvert
+  settings:
+    govet:
+      enable-all: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # Public types keep their fields in semantic order.
+      - linters: [govet]
+        text: '^fieldalignment:'
+        source: '^type [A-Z][A-Za-z0-9_]* struct'
+      # Tests construct protocol fixtures, including special TLS and socket cases.
+      - path: '_test\.go$'
+        linters: [gosec]
+      - path: '_test\.go$'
+        linters: [govet]
+        text: '^(shadow|unusedwrite):'
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
