@@ -423,5 +423,8 @@ func (c *Client) Check(ctx context.Context, cfg Config) (KeyStatus, error) {
 		return KeyStatus{}, err
 	}
 	set, err := p.keys.fetch(ctx, true)
-	return KeyStatus{Count: len(set.keys), Expires: set.expires}, err
+	if err != nil {
+		return KeyStatus{}, err
+	}
+	return KeyStatus{Count: len(set.keys), Expires: set.expires}, nil
 }

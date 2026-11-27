@@ -65,6 +65,13 @@ func openFixture(t *testing.T, cfg Config, directory *fakeDirectory) *Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return connectService(t, d)
+}
+
+// connectService opens a session on d and binds the service account; the
+// session is closed when the test ends.
+func connectService(t *testing.T, d *Dir) *Conn {
+	t.Helper()
 	c, err := d.Connect(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -468,14 +475,7 @@ func TestSearchIgnoresContinuationReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := dir.Connect(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close() })
-	if err := c.BindService(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	c := connectService(t, dir)
 	entry, found, err := c.FindLogin(t.Context(), "alice", nil)
 	if err != nil || !found || entry.DN != alice.DN {
 		t.Fatalf("entry alongside reference = %+v, %t, %v", entry, found, err)

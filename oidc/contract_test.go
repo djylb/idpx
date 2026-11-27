@@ -410,5 +410,5 @@ func TestExchangeClientAuthentication(t *testing.T) {
 
 type errorBody struct{ err error }
 
-func (b errorBody) Read([]byte) (int, error) { return 0, b.err }
-func (errorBody) Close() error               { return nil }
+func (b errorBody) Read(_ []byte) (int, error) { return 0, b.err }
+func (errorBody) Close() error                 { return nil }

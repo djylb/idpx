@@ -147,7 +147,7 @@ func (d *Dir) connect(ctx context.Context) (*Conn, error) {
 	if d.endpoint.Transport == TransportLDAPS {
 		conn := tls.Client(stream, d.tls)
 		if err := conn.HandshakeContext(ctx); err != nil {
-			_ = raw.Close()
+			_ = conn.Close()
 			return nil, unavailable(err)
 		}
 		state = conn.ConnectionState()
