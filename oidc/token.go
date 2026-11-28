@@ -188,7 +188,7 @@ func (c *Client) exchangeCode(ctx context.Context, endpoint string, cfg Config, 
 		return tokenResponse{}, time.Time{}, reqErr
 	}
 
-	t, err := parseTokenResponse(res.Header.Get("Content-Type"), body)
+	t, wellFormed := parseTokenResponse(res.Header.Get("Content-Type"), body)
 	status := res.StatusCode
 	switch {
 	case unavailableHTTP(status) || t.ErrorCode == "server_error" || t.ErrorCode == "temporarily_unavailable":
@@ -197,8 +197,8 @@ func (c *Client) exchangeCode(ctx context.Context, endpoint string, cfg Config, 
 		return tokenResponse{}, time.Time{}, fmt.Errorf("%w: HTTP status %d", ErrAuthorization, status)
 	case status < 200 || status >= 300:
 		return tokenResponse{}, time.Time{}, classifyHTTP(status)
-	case err != nil:
-		// Parse errors can include untrusted response fields.
+	case !wellFormed:
+		// The parse error itself is dropped: it can quote untrusted response fields.
 		return tokenResponse{}, time.Time{}, fmt.Errorf("%w: malformed token response", ErrProviderResponse)
 	}
 	var expiry time.Time
@@ -212,15 +212,18 @@ func (c *Client) exchangeCode(ctx context.Context, endpoint string, cfg Config, 
 	return t, expiry, nil
 }
 
-func parseTokenResponse(contentType string, body []byte) (tokenResponse, error) {
+// parseTokenResponse decodes a token endpoint response. A malformed JSON
+// body still yields the fields decoded before the error, so an error code
+// keeps its classification; ok reports whether the whole body was valid.
+func parseTokenResponse(contentType string, body []byte) (t tokenResponse, ok bool) {
 	mediaType, _, _ := mime.ParseMediaType(contentType)
 	switch mediaType {
 	case "application/x-www-form-urlencoded", "text/plain":
 		fields, err := url.ParseQuery(string(body))
 		if err != nil {
-			return tokenResponse{}, err
+			return tokenResponse{}, false
 		}
-		t := tokenResponse{
+		t = tokenResponse{
 			AccessToken: fields.Get("access_token"),
 			TokenType:   fields.Get("token_type"),
 			IDToken:     fields.Get("id_token"),
@@ -230,11 +233,9 @@ func parseTokenResponse(contentType string, body []byte) (tokenResponse, error) 
 			n := json.Number(fields.Get("expires_in"))
 			t.ExpiresIn = &n
 		}
-		return t, nil
+		return t, true
 	default:
-		var t tokenResponse
-		err := json.Unmarshal(body, &t)
-		return t, err
+		return t, json.Unmarshal(body, &t) == nil
 	}
 }
 
