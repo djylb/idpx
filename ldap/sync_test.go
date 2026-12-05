@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/djylb/idpx/ldap/ldaptest"
 )
 
 func TestPullFullAndIncremental(t *testing.T) {
@@ -13,11 +15,11 @@ func TestPullFullAndIncremental(t *testing.T) {
 	bob := user("bob", "20261110000000Z")
 	bob.Attrs["employeeType"] = []string{"disabled"}
 	carol := user("carol", "20261109000000Z")
-	f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"}, alice, bob, carol)
+	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice, bob, carol)
 	conn := openFixture(t, fixtureConfig(), f)
 	pulled, err := conn.Pull(t.Context(), PullOptions{Groups: true})
-	if err != nil || pulled.Cursor != "20261110000000Z" || len(pulled.Entries) != 3 || f.pageCount() < 2 {
-		t.Fatalf("full pull %+v, %v, %d pages", pulled, err, f.pageCount())
+	if err != nil || pulled.Cursor != "20261110000000Z" || len(pulled.Entries) != 3 || f.Pages() < 2 {
+		t.Fatalf("full pull %+v, %v, %d pages", pulled, err, f.Pages())
 	}
 	if !pulled.Entries[0].Active || pulled.Entries[1].Active || !slices.Equal(pulled.Entries[0].Groups, []string{teamDN}) {
 		t.Fatalf("activity or group mismatch: %+v", pulled.Entries)
@@ -27,7 +29,7 @@ func TestPullFullAndIncremental(t *testing.T) {
 		t.Fatalf("since %q", since)
 	}
 	carol.Attrs["modifyTimestamp"] = []string{"20261110120000Z"}
-	f.set(alice, bob, carol)
+	f.Set(alice, bob, carol)
 	next, err := conn.Pull(t.Context(), PullOptions{Since: since})
 	if err != nil || next.Cursor != "20261110120000Z" || len(next.Entries) != 2 || next.Entries[0].Login != "bob" ||
 		next.Entries[1].Login != "carol" || len(next.Entries[0].Groups) != 0 {
@@ -46,7 +48,7 @@ func TestPullGroupMembership(t *testing.T) {
 				g.Attrs["objectClass"] = []string{"group"}
 			}
 			outside := "cn=other,ou=elsewhere,dc=example"
-			f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"},
+			f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"},
 				alice, bob, g, group(outside, bob.DN))
 			cfg := fixtureConfig()
 			cfg.Groups, cfg.GroupBase = mode, groupBase
@@ -75,9 +77,9 @@ func TestPullGroupRanges(t *testing.T) {
 				members[i] = fmt.Sprintf("uid=member-%d,%s", i, usersBase)
 			}
 			members[0], members[1500], members[3000] = alice.DN, bob.DN, carol.DN
-			f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"},
+			f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"},
 				alice, bob, carol, group(teamDN, members...))
-			f.memberLimit = limit
+			f.SetMemberRange(limit)
 			cfg := fixtureConfig()
 			cfg.Groups, cfg.GroupBase = GroupsSearch, groupBase
 			conn := openFixture(t, cfg, f)
@@ -100,11 +102,11 @@ func TestPullFailureDiscardsPartialResults(t *testing.T) {
 			alice, bob, carol := user("alice", ""), user("bob", ""), user("carol", "")
 			g := group(teamDN)
 			g.Attrs["member;range=1-*"] = []string{alice.DN}
-			f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"}, alice, bob, carol, g)
+			f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice, bob, carol, g)
 			cfg := fixtureConfig()
 			cfg.Groups, cfg.GroupBase = GroupsSearch, groupBase
 			if failed == "page" {
-				f.failPage = 2
+				f.FailPage(2)
 			}
 			conn := openFixture(t, cfg, f)
 			pulled, err := conn.Pull(t.Context(), PullOptions{Groups: true})
@@ -138,7 +140,7 @@ func TestPullNormalizesGroupAndMemberDNs(t *testing.T) {
 	alice.DN = `uid=alice+cn=Alice\, Smith,` + usersBase
 	groupDN := `UID=42+CN=Engineering\2c Team,` + groupBase
 	g := group(groupDN, `CN=ALICE\2c SMITH+UID=ALICE, OU=People, DC=Example`)
-	f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"}, alice, g)
+	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice, g)
 	cfg := fixtureConfig()
 	cfg.Groups, cfg.GroupBase = GroupsSearch, groupBase
 	conn := openFixture(t, cfg, f)

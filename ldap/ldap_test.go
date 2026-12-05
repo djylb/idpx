@@ -15,6 +15,8 @@ import (
 	"time"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
+
+	"github.com/djylb/idpx/ldap/ldaptest"
 )
 
 const (
@@ -24,7 +26,7 @@ const (
 	serviceDN = "cn=reader,dc=example"
 )
 
-func user(login, stamp string, groups ...string) fakeEntry {
+func user(login, stamp string, groups ...string) ldaptest.Entry {
 	attrs := map[string][]string{
 		"objectClass": {"inetOrgPerson"}, "uid": {login}, "entryUUID": {"uuid-" + login},
 		"mail": {login + "@example.invalid"}, "modifyTimestamp": {stamp},
@@ -32,11 +34,11 @@ func user(login, stamp string, groups ...string) fakeEntry {
 	if len(groups) != 0 {
 		attrs["memberOf"] = groups
 	}
-	return fakeEntry{DN: "uid=" + login + "," + usersBase, Attrs: attrs, Password: "user-secret"}
+	return ldaptest.Entry{DN: "uid=" + login + "," + usersBase, Attrs: attrs, Password: "user-secret"}
 }
 
-func group(dn string, members ...string) fakeEntry {
-	return fakeEntry{DN: dn, Attrs: map[string][]string{
+func group(dn string, members ...string) ldaptest.Entry {
+	return ldaptest.Entry{DN: dn, Attrs: map[string][]string{
 		"objectClass": {"groupOfNames"},
 		"member":      members,
 	}}
@@ -58,10 +60,10 @@ func adFixtureConfig(cfg Config) Config {
 	return cfg
 }
 
-func openFixture(t *testing.T, cfg Config, directory *fakeDirectory) *Conn {
+func openFixture(t *testing.T, cfg Config, directory *ldaptest.Server) *Conn {
 	t.Helper()
-	t.Cleanup(directory.wg.Wait)
-	d, err := New(cfg, "service-secret", Options{DialContext: directory.dial, ValidateEndpoint: allowEndpoint})
+	t.Cleanup(directory.Wait)
+	d, err := New(cfg, "service-secret", Options{DialContext: directory.Dial, ValidateEndpoint: allowEndpoint})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,14 +92,14 @@ func TestBindAndLookup(t *testing.T) {
 			alice := user("alice", "20261101000000Z", "CN=ENGINEERING,OU=GROUPS,DC=EXAMPLE")
 			bob := user("bob", "20261101000000Z")
 			bob.Attrs["employeeType"] = []string{"disabled"}
-			f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"}, alice, bob, group(teamDN, alice.DN))
+			f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice, bob, group(teamDN, alice.DN))
 			cfg := fixtureConfig()
 			cfg.Groups, cfg.GroupBase = mode, groupBase
 			if mode == GroupsNested {
 				cfg = adFixtureConfig(cfg)
 			}
 			c := openFixture(t, cfg, f)
-			if f.bindCount(serviceDN) != 1 {
+			if f.Binds(serviceDN) != 1 {
 				t.Fatal("service bind did not reach the directory")
 			}
 			got, ok, err := c.FindLogin(ctx, "alice", []string{teamDN})
@@ -118,13 +120,13 @@ func TestBindAndLookup(t *testing.T) {
 			if err := c.BindUser(ctx, alice.DN, "bad"); !errors.Is(err, ErrCredentials) {
 				t.Fatalf("bad password: %v", err)
 			}
-			binds := f.bindCount(alice.DN)
+			binds := f.Binds(alice.DN)
 			for _, pair := range [][2]string{{alice.DN, ""}, {"", "user-secret"}, {" ", "user-secret"}} {
 				if err := c.BindUser(ctx, pair[0], pair[1]); !errors.Is(err, ErrCredentials) {
 					t.Fatalf("empty credentials: %v", err)
 				}
 			}
-			if f.bindCount(alice.DN) != binds || f.bindCount("") != 0 || f.bindCount(" ") != 0 {
+			if f.Binds(alice.DN) != binds || f.Binds("") != 0 || f.Binds(" ") != 0 {
 				t.Fatal("empty credentials reached a bind")
 			}
 		})
@@ -135,13 +137,13 @@ func TestLookupEscapingAndUniqueness(t *testing.T) {
 	base := user("normal", "")
 	other := user("other", "")
 	third := user("third", "")
-	for _, other := range []fakeEntry{other, third} {
+	for _, other := range []ldaptest.Entry{other, third} {
 		other.Attrs["uid"] = []string{"normal"}
 	}
 	literal := user("literal", "")
 	literal.Attrs["uid"] = []string{"*)(uid=*)"}
-	c := openFixture(t, fixtureConfig(), newFakeDirectory(
-		fakeEntry{DN: serviceDN, Password: "service-secret"}, base, other, third, literal,
+	c := openFixture(t, fixtureConfig(), ldaptest.New(
+		ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, base, other, third, literal,
 	))
 	for _, query := range []string{"normal", "*)(uid=*"} {
 		if e, ok, err := c.FindLogin(t.Context(), query, nil); e != nil || ok || err != nil {
@@ -156,7 +158,7 @@ func TestLookupEscapingAndUniqueness(t *testing.T) {
 func TestBinarySubject(t *testing.T) {
 	alice := user("alice", "")
 	alice.Attrs["objectGUID"] = []string{"\x00\xff\x2a\x3f"}
-	f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"}, alice)
+	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice)
 	cfg := fixtureConfig()
 	cfg.IDAttr = "OBJECTGUID"
 	c := openFixture(t, cfg, f)
@@ -245,28 +247,22 @@ func TestSecureTransports(t *testing.T) {
 	for _, mode := range []Transport{TransportLDAPS, TransportStartTLS} {
 		t.Run(string(mode), func(t *testing.T) {
 			for _, expired := range []bool{false, true} {
-				f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"})
-				t.Cleanup(f.wg.Wait)
+				f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"})
+				t.Cleanup(f.Wait)
 				serverTLS := &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12}
 				cfg := fixtureConfig()
 				cfg.Plaintext, cfg.CAPEM, cfg.ServerName = false, ca, "certificate.example.invalid"
-				dial := f.dial
+				dial := f.Dial
 				if mode == TransportLDAPS {
 					cfg.URL = "ldaps://directory.example.invalid"
-					dial = func(_ context.Context, _, addr string) (net.Conn, error) {
+					dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
 						if addr != "directory.example.invalid:636" {
 							t.Errorf("LDAPS address %q", addr)
 						}
-						client, server := net.Pipe()
-						f.wg.Go(func() {
-							// Close the pipe on server exit to unblock the client.
-							defer func() { _ = server.Close() }()
-							f.conn(tls.Server(server, serverTLS))
-						})
-						return client, nil
+						return f.DialTLS(ctx, serverTLS)
 					}
 				} else {
-					f.tls = serverTLS
+					f.SetStartTLS(serverTLS)
 				}
 				clock := now
 				if expired {
@@ -387,8 +383,8 @@ func TestInterruptedRequestReleasesSlot(t *testing.T) {
 func TestDialFailureReleasesSlot(t *testing.T) {
 	refused := errors.New("dial refused")
 	attempts := 0
-	f := newFakeDirectory()
-	t.Cleanup(f.wg.Wait)
+	f := ldaptest.New()
+	t.Cleanup(f.Wait)
 	dir, err := New(fixtureConfig(), "service-secret", Options{
 		MaxConns: 1, ValidateEndpoint: allowEndpoint,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -396,7 +392,7 @@ func TestDialFailureReleasesSlot(t *testing.T) {
 			if attempts == 1 {
 				return nil, refused
 			}
-			return f.dial(ctx, network, addr)
+			return f.Dial(ctx, network, addr)
 		},
 	})
 	if err != nil {
@@ -431,13 +427,13 @@ func (c closeErrorConn) Close() error {
 }
 
 func TestCloseReturnsSocketErrorAndReleasesSlot(t *testing.T) {
-	f := newFakeDirectory()
-	t.Cleanup(f.wg.Wait)
+	f := ldaptest.New()
+	t.Cleanup(f.Wait)
 	closeErr := errors.New("injected close error")
 	dir, err := New(fixtureConfig(), "service-secret", Options{
 		MaxConns: 1, ValidateEndpoint: allowEndpoint,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			raw, err := f.dial(ctx, network, address)
+			raw, err := f.Dial(ctx, network, address)
 			if err != nil {
 				return nil, err
 			}
@@ -461,16 +457,16 @@ func TestCloseReturnsSocketErrorAndReleasesSlot(t *testing.T) {
 
 func TestSearchIgnoresContinuationReferences(t *testing.T) {
 	alice := user("alice", "")
-	f := newFakeDirectory(fakeEntry{DN: serviceDN, Password: "service-secret"}, alice)
-	f.reference = true
-	t.Cleanup(f.wg.Wait)
+	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice)
+	f.SetReference("ldap://other.example.invalid/ou=people,dc=example")
+	t.Cleanup(f.Wait)
 	var destinations []string
 	dir, err := New(fixtureConfig(), "service-secret", Options{
 		ValidateEndpoint: func(_ context.Context, e Endpoint) error {
 			destinations = append(destinations, e.Host)
 			return nil
 		},
-		DialContext: f.dial,
+		DialContext: f.Dial,
 	})
 	if err != nil {
 		t.Fatal(err)

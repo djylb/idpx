@@ -1,4 +1,15 @@
-package ldap
+// Package ldaptest is an in-process LDAP directory double for tests of
+// LDAP clients: an LDAPv3 server answering simple bind, search (base and
+// one-level and subtree scope; and, or, not, equality, ordering, present and
+// extensible-match filters; the RFC 2696 paged results control; optional
+// AD member ranges and search result references), StartTLS and unbind.
+// It serves any net.Listener or net.Conn, or hands out in-memory
+// connections through Dial. Equality and DN comparisons ignore case, as
+// directory strings do; ordering filters compare bytewise. Entries and
+// their attribute maps belong to the server once passed to New or Set: replace
+// them with Set instead of modifying them. It is a test double, not a
+// conformant server.
+package ldaptest
 
 import (
 	"context"
@@ -40,60 +51,142 @@ func pagingControl(cookie string) *ber.Packet {
 	return c
 }
 
-// fakeEntry is a directory object. An empty password cannot bind.
-type fakeEntry struct {
-	DN       string
+// Entry is one directory object. An empty Password cannot bind.
+type Entry struct {
 	Attrs    map[string][]string
+	DN       string
 	Password string
 }
 
-// fakeDirectory implements the LDAPv3 operations exercised by tests.
-type fakeDirectory struct {
+// Server is the directory. Set, SetMemberRange, SetStartTLS, SetReference,
+// FailSearch and FailPage may be called while connections are being served.
+type Server struct {
 	// binds counts bind requests by DN (lower case).
-	binds   map[string]int
-	tls     *tls.Config
-	entries []fakeEntry
-	wg      sync.WaitGroup
-	mu      sync.Mutex
+	binds     map[string]int
+	tls       *tls.Config
+	reference string
+	entries   []Entry
+	wg        sync.WaitGroup
+	mu        sync.Mutex
 	// pages counts the paged search requests answered.
 	pages       int
 	memberLimit int
 	failPage    int
-	reference   bool
+	fail        bool
 }
 
-func (s *fakeDirectory) pageCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pages
+// New makes a server holding entries.
+func New(entries ...Entry) *Server {
+	return &Server{entries: entries, binds: make(map[string]int)}
 }
 
-func newFakeDirectory(entries ...fakeEntry) *fakeDirectory {
-	return &fakeDirectory{entries: entries, binds: make(map[string]int)}
-}
-
-func (s *fakeDirectory) set(entries ...fakeEntry) {
+// Set replaces the entries.
+func (s *Server) Set(entries ...Entry) {
 	s.mu.Lock()
 	s.entries = entries
 	s.mu.Unlock()
 }
 
-func (s *fakeDirectory) bindCount(dn string) int {
+// Pages returns the number of paged search requests answered.
+func (s *Server) Pages() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pages
+}
+
+// Binds returns the number of bind requests for dn.
+func (s *Server) Binds(dn string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.binds[strings.ToLower(dn)]
 }
 
-func (s *fakeDirectory) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+// SetMemberRange enables AD-style member range responses with a maximum
+// of size values per response. Zero disables range responses.
+func (s *Server) SetMemberRange(size int) {
+	s.mu.Lock()
+	s.memberLimit = size
+	s.mu.Unlock()
+}
+
+// FailSearch makes every later search answer busy (on) or work again.
+func (s *Server) FailSearch(on bool) {
+	s.mu.Lock()
+	s.fail = on
+	s.mu.Unlock()
+}
+
+// FailPage makes the nth paged search request answer busy, counted over
+// the life of the server. Zero disables it.
+func (s *Server) FailPage(n int) {
+	s.mu.Lock()
+	s.failPage = n
+	s.mu.Unlock()
+}
+
+// SetStartTLS makes the server accept StartTLS and upgrade the connection
+// with cfg. Nil refuses StartTLS.
+func (s *Server) SetStartTLS(cfg *tls.Config) {
+	s.mu.Lock()
+	s.tls = cfg
+	s.mu.Unlock()
+}
+
+// SetReference appends a search result reference with uri to every search
+// response. An empty uri turns it off.
+func (s *Server) SetReference(uri string) {
+	s.mu.Lock()
+	s.reference = uri
+	s.mu.Unlock()
+}
+
+// Serve accepts connections on l until Accept fails.
+func (s *Server) Serve(l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Go(func() { s.ServeConn(c) })
+	}
+}
+
+// ServeConn serves one connection until the client unbinds or the
+// connection fails, then closes it. Pass a tls.Server conn to serve LDAPS.
+func (s *Server) ServeConn(c net.Conn) { s.conn(c) }
+
+// Wait waits for the connections started by Serve, Dial and DialTLS to end.
+// Call it only after the last of those.
+func (s *Server) Wait() { s.wg.Wait() }
+
+// Dial returns the client end of an in-memory connection served by s. Its
+// signature fits a dialer hook; the network and address are ignored.
+func (s *Server) Dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	return s.dial(ctx, nil)
+}
+
+// DialTLS is like Dial but the server end speaks TLS from the first byte
+// with cfg, as LDAPS does.
+func (s *Server) DialTLS(ctx context.Context, cfg *tls.Config) (net.Conn, error) {
+	return s.dial(ctx, cfg)
+}
+
+func (s *Server) dial(ctx context.Context, cfg *tls.Config) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	client, server := net.Pipe()
-	s.wg.Go(func() { s.conn(server) })
+	s.wg.Go(func() {
+		if cfg != nil {
+			s.ServeConn(tls.Server(server, cfg))
+			return
+		}
+		s.ServeConn(server)
+	})
 	return client, nil
 }
 
-func (s *fakeDirectory) conn(c net.Conn) {
+func (s *Server) conn(c net.Conn) {
 	defer func(raw net.Conn) { _ = raw.Close() }(c)
 	for {
 		p, err := ber.ReadPacket(c)
@@ -116,14 +209,17 @@ func (s *fakeDirectory) conn(c net.Conn) {
 				_, _ = c.Write(r.Bytes())
 			}
 		case 23: // extended request
-			if s.tls == nil || len(req.Children) != 1 || str(req.Children[0]) != "1.3.6.1.4.1.1466.20037" {
+			s.mu.Lock()
+			cfg := s.tls
+			s.mu.Unlock()
+			if cfg == nil || len(req.Children) != 1 || str(req.Children[0]) != "1.3.6.1.4.1.1466.20037" {
 				_, _ = c.Write(result(id, 24, 2, "unsupported").Bytes())
 				continue
 			}
 			if _, err := c.Write(result(id, 24, 0, "").Bytes()); err != nil {
 				return
 			}
-			c = tls.Server(c, s.tls)
+			c = tls.Server(c, cfg)
 		default:
 			return
 		}
@@ -146,7 +242,7 @@ func result(id any, tag ber.Tag, code int64, diag string) *ber.Packet {
 	return p
 }
 
-func (s *fakeDirectory) bind(id any, req *ber.Packet) *ber.Packet {
+func (s *Server) bind(id any, req *ber.Packet) *ber.Packet {
 	if len(req.Children) < 3 {
 		return result(id, 1, 2, "")
 	}
@@ -170,7 +266,7 @@ func str(p *ber.Packet) string {
 	return p.Data.String()
 }
 
-func (s *fakeDirectory) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
+func (s *Server) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
 	if len(req.Children) < 8 {
 		return []*ber.Packet{result(id, 5, 2, "")}
 	}
@@ -183,10 +279,11 @@ func (s *fakeDirectory) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
 		}
 	}
 	s.mu.Lock()
+	failing := s.fail
 	if paged {
 		s.pages++
 	}
-	failing := paged && s.pages == s.failPage
+	failing = failing || paged && s.pages == s.failPage
 	s.mu.Unlock()
 	if failing {
 		return []*ber.Packet{result(id, 5, 51, "busy")}
@@ -196,15 +293,20 @@ func (s *fakeDirectory) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
 	filter := req.Children[6]
 	var out []*ber.Packet
 	s.mu.Lock()
-	entries := append([]fakeEntry(nil), s.entries...)
-	memberLimit := s.memberLimit
+	entries := append([]Entry(nil), s.entries...)
+	memberLimit, reference := s.memberLimit, s.reference
 	s.mu.Unlock()
 	found := false
 	for _, e := range entries {
 		dn := strings.ToLower(e.DN)
-		in := dn == base
-		if scope != 0 {
-			in = in || strings.HasSuffix(dn, ","+base)
+		in := dn == base && scope != 1
+		if rest, below := strings.CutSuffix(dn, ","+base); below {
+			switch scope {
+			case 1: // one level: direct children only
+				in = in || !strings.Contains(rest, ",")
+			case 2: // subtree
+				in = true
+			}
 		}
 		if in {
 			found = true
@@ -250,11 +352,11 @@ func (s *fakeDirectory) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
 		cs.AppendChild(pagingControl(next))
 		done.AppendChild(cs)
 	}
-	if s.reference {
+	if reference != "" {
 		p := envelope(id)
 		r := ber.Encode(ber.ClassApplication, ber.TypeConstructed, 19, nil, "SearchResultReference")
 		r.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString,
-			"ldap://other.example.invalid/ou=people,dc=example", "uri"))
+			reference, "uri"))
 		p.AppendChild(r)
 		out = append(out, p)
 	}
@@ -272,6 +374,8 @@ func appendAttr(attrs *ber.Packet, key string, vs []string) {
 	attrs.AppendChild(a)
 }
 
+// appendMemberRange answers like Active Directory: only a request naming
+// member or member;range=N-* returns the attribute, in ranges of limit.
 func appendMemberRange(attrs, requested *ber.Packet, key string, vs []string, limit int) {
 	for _, a := range requested.Children {
 		name := strings.ToLower(str(a))
@@ -304,7 +408,7 @@ func appendMemberRange(attrs, requested *ber.Packet, key string, vs []string, li
 	}
 }
 
-func values(e fakeEntry, attr string) []string {
+func values(e Entry, attr string) []string {
 	for k, vs := range e.Attrs {
 		if strings.EqualFold(k, attr) {
 			return vs
@@ -316,7 +420,7 @@ func values(e fakeEntry, attr string) []string {
 	return nil
 }
 
-func has(e fakeEntry, attr, val string) bool {
+func has(e Entry, attr, val string) bool {
 	if strings.EqualFold(attr, "objectClass") && val == "*" {
 		return true
 	}
@@ -329,7 +433,7 @@ func has(e fakeEntry, attr, val string) bool {
 }
 
 // match evaluates an RFC 4511 filter.
-func match(e fakeEntry, f *ber.Packet) bool {
+func match(e Entry, f *ber.Packet) bool {
 	switch uint64(f.Tag) {
 	case 0:
 		for _, c := range f.Children {

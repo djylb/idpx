@@ -64,11 +64,11 @@ func TestTypedFailuresAndClaims(t *testing.T) {
 	ctx := t.Context()
 	now := ck.now()
 	is.SetClaims(is.base(now))
-	is.jwksStatus.Store(http.StatusServiceUnavailable)
+	is.SetJWKSStatus(http.StatusServiceUnavailable)
 	if _, err := c.VerifyIDToken(ctx, cfg, is.sign(t), "n1"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("JWKS outage = %v", err)
 	}
-	is.jwksStatus.Store(0)
+	is.SetJWKSStatus(0)
 	if _, err := c.Exchange(ctx, cfg, "refused", testAuthRequest); !errors.Is(err, ErrAuthorization) {
 		t.Fatalf("code rejected = %v", err)
 	}
@@ -143,8 +143,8 @@ func TestDiscoveryWaitCanBeCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("waiter = %v", err)
 	}
-	if _, err := c.Discover(t.Context(), cfg); err != nil || is.discoveryCount.Load() != 1 {
-		t.Fatalf("cached discovery = %v, requests %d", err, is.discoveryCount.Load())
+	if _, err := c.Discover(t.Context(), cfg); err != nil || is.DiscoveryRequests() != 1 {
+		t.Fatalf("cached discovery = %v, requests %d", err, is.DiscoveryRequests())
 	}
 }
 
@@ -211,8 +211,8 @@ func TestSignedUserInfo(t *testing.T) {
 	if _, err := c.UserInfo(ctx, tok); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("wrong signed audience = %v", err)
 	}
-	if is.JWKS.Load() != 1 {
-		t.Fatalf("JWKS fetches = %d, want shared cached keys", is.JWKS.Load())
+	if is.JWKSRequests() != 1 {
+		t.Fatalf("JWKS fetches = %d, want shared cached keys", is.JWKSRequests())
 	}
 }
 
@@ -299,13 +299,13 @@ func TestJWKSStaleGrace(t *testing.T) {
 	}
 	is.SetClaims(is.base(ck.now()))
 	raw := is.sign(t)
-	is.jwksStatus.Store(http.StatusServiceUnavailable)
+	is.SetJWKSStatus(http.StatusServiceUnavailable)
 	ck.add(ttl)
 	if _, err := c.VerifyIDToken(ctx, cfg, raw, "n1"); err != nil {
 		t.Fatalf("signature with stale keys = %v", err)
 	}
-	if got, err := c.Check(ctx, cfg); err != nil || got != want || is.JWKS.Load() != 2 {
-		t.Fatalf("stale key status = %+v, %v, attempts %d", got, err, is.JWKS.Load())
+	if got, err := c.Check(ctx, cfg); err != nil || got != want || is.JWKSRequests() != 2 {
+		t.Fatalf("stale key status = %+v, %v, attempts %d", got, err, is.JWKSRequests())
 	}
 	ck.add(grace - time.Nanosecond)
 	if got, err := c.Check(ctx, cfg); err != nil || got != want {
@@ -315,7 +315,7 @@ func TestJWKSStaleGrace(t *testing.T) {
 	if got, err := c.Check(ctx, cfg); !errors.Is(err, ErrUnavailable) || got != (KeyStatus{}) {
 		t.Fatalf("key status at stale cutoff = %+v, %v", got, err)
 	}
-	is.jwksStatus.Store(0)
+	is.SetJWKSStatus(0)
 	want.Expires = ck.now().Add(ttl)
 	if got, err := c.Check(ctx, cfg); err != nil || got != want {
 		t.Fatalf("key status after recovery = %+v, %v", got, err)

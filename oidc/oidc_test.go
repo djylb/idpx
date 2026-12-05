@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/djylb/idpx/oidc/oidctest"
 )
 
 type clock struct {
@@ -21,7 +23,10 @@ func (c *clock) add(d time.Duration) {
 	c.mu.Unlock()
 }
 
-type issuer struct{ *testProvider }
+// testIssuerURL is the issuer identifier of the in-process provider.
+const testIssuerURL = "https://issuer.example"
+
+type issuer struct{ *oidctest.Provider }
 
 func (is *issuer) sign(t *testing.T) string {
 	t.Helper()
@@ -34,11 +39,11 @@ func (is *issuer) sign(t *testing.T) string {
 
 func setup(t *testing.T) (*issuer, *Client, *clock, Config) {
 	t.Helper()
-	x, err := newTestProvider()
+	x, err := oidctest.New(testIssuerURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	is := &issuer{testProvider: x}
+	is := &issuer{Provider: x}
 	ck := &clock{t: time.Unix(1_800_000_000, 0)}
 	c := New(Options{Transport: is, Now: ck.now})
 	cfg := Config{Issuer: testIssuerURL, ClientID: "test-client", Scopes: []string{"openid"}, ClockSkew: 60 * time.Second, RedirectURL: "https://client.example/callback"}
@@ -149,27 +154,27 @@ func TestUnknownKidRateLimited(t *testing.T) {
 	if _, err := c.VerifyIDToken(ctx, cfg, is.sign(t), "n1"); err != nil {
 		t.Fatal(err)
 	}
-	n := is.JWKS.Load()
+	n := is.JWKSRequests()
 	is.SetKid("k2") // the IdP rotated: tokens carry k2, the cache holds k1
 	tok := is.sign(t)
 	if _, err := c.VerifyIDToken(ctx, cfg, tok, "n1"); err == nil {
 		t.Fatal("a fetch within the gap: the cache is still k1") // forced refresh refused within the gap
 	}
-	if is.JWKS.Load() != n {
-		t.Fatalf("refetched within the gap: %d → %d", n, is.JWKS.Load())
+	if is.JWKSRequests() != n {
+		t.Fatalf("refetched within the gap: %d → %d", n, is.JWKSRequests())
 	}
 	ck.add(DefaultRefreshGap)
 	if _, err := c.VerifyIDToken(ctx, cfg, tok, "n1"); err != nil {
 		t.Fatalf("after the gap the rotated key is fetched: %v", err)
 	}
-	if is.JWKS.Load() != n+1 {
-		t.Fatalf("fetches %d", is.JWKS.Load()-n)
+	if is.JWKSRequests() != n+1 {
+		t.Fatalf("fetches %d", is.JWKSRequests()-n)
 	}
 	for range 5 { // forged kids: no more fetches within the gap
 		is.SetKid("forged")
 		_, _ = c.VerifyIDToken(ctx, cfg, is.sign(t), "n1")
 	}
-	if is.JWKS.Load() != n+1 {
+	if is.JWKSRequests() != n+1 {
 		t.Fatal("forged kids hammer the JWKS")
 	}
 }

@@ -8,6 +8,8 @@ device authorization broker. Requires Go 1.26.0 or later.
 | `github.com/djylb/idpx/oidc` | Discovery, cached signing keys, authorization code with PKCE, ID tokens, UserInfo and back-channel logout |
 | `github.com/djylb/idpx/ldap` | StartTLS and LDAPS, simple binds, user and group lookups, paged directory reads |
 | `github.com/djylb/idpx/devicegrant` | Short-code device authorization with approval from a second terminal and one-time grant collection |
+| `github.com/djylb/idpx/oidc/oidctest` | In-process OpenID Connect provider double for tests |
+| `github.com/djylb/idpx/ldap/ldaptest` | In-memory LDAPv3 directory double for tests |
 
 The application supplies trusted provider configuration, selects network policy,
 manages sessions and stores any directory synchronization state.
@@ -267,6 +269,39 @@ collection even if minting started just before expiry. Arrange for external
 credentials to have their own lifetime. Request and grant values are shallow
 copies; synchronize access to shared data.
 
+## Test doubles
+
+`oidctest` and `ldaptest` are test helpers for programs that use `oidc` and
+`ldap`. They are doubles, not conformant servers.
+
+`oidctest.Provider` serves discovery, a signing-key set, a token endpoint that
+accepts one fixed code (`Code`) and returns an ID token signed over the claims
+set by `SetClaims`, and UserInfo. `oidctest.New(issuer)` is in-process: use the
+provider as the client's `http.RoundTripper` and no socket is needed.
+`oidctest.NewTLS()` starts an `httptest` TLS server whose certificate
+`Certificate` returns for a root pool. `SetKid`, `SetAlg`, `SetJWKSStatus` and
+`RequireClientSecretPost` shape failures; `Verifier`, `DiscoveryRequests` and
+`JWKSRequests` report what the client sent.
+
+```go
+p, _ := oidctest.New("https://issuer.example")
+client := oidc.New(oidc.Options{Transport: p})
+p.SetClaims(map[string]any{"iss": p.URL(), "aud": "web", "sub": "u1" /* ... */})
+```
+
+`ldaptest.Server` answers simple bind, subtree and base searches with and,
+or, not, equality, ordering, presence and extensible-match filters, RFC 2696
+paging, AD member ranges (`SetMemberRange`), search result references
+(`SetReference`), StartTLS (`SetStartTLS`) and unbind. Serve a `net.Listener`
+with `Serve`, one connection with `ServeConn`, or hand an in-memory
+connection to the client through `Dial` and `DialTLS`. `Binds` and `Pages`
+count requests; `FailSearch` and `FailPage` inject a busy result.
+
+```go
+srv := ldaptest.New(ldaptest.Entry{DN: "cn=svc,dc=example", Password: "pw"})
+dir, _ := ldap.New(cfg, "pw", ldap.Options{DialContext: srv.Dial})
+```
+
 ## Errors
 
 Use `errors.Is` with each package's sentinel values. The `devicegrant`
@@ -299,7 +334,7 @@ reports `ErrConfig` on connect. Operations on a closed LDAP `Conn` report
 - [go-ldap](https://github.com/go-ldap/ldap) supplies LDAPv3 wire encoding,
   StartTLS, binds, search and paging controls.
 - [asn1-ber](https://github.com/go-asn1-ber/asn1-ber) is also used directly
-  by the LDAP test peer to encode and inspect protocol messages.
+  by `ldaptest` to encode and inspect protocol messages.
 - [timeshim](https://github.com/djylb/timeshim) supplies the injectable
   clock used by `devicegrant`.
 
