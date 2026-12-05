@@ -144,7 +144,12 @@ func required(w http.ResponseWriter, attr string) {
 // attrName lowers a PATCH path or filter attribute and drops the core
 // schema URN prefix of res.
 func attrName(a, res string) string {
-	a = strings.ToLower(a)
+	// the attribute part only: a value filter keeps its case
+	if i := strings.IndexByte(a, '['); i >= 0 {
+		a = strings.ToLower(a[:i]) + a[i:]
+	} else {
+		a = strings.ToLower(a)
+	}
 	if rest, ok := strings.CutPrefix(a, strings.ToLower(res)+":"); ok {
 		return rest
 	}
@@ -365,6 +370,10 @@ func (q *req) patchUser(id string) {
 		required(q.w, "userName")
 		return
 	}
+	if a == u.UserAttrs {
+		writeJSON(q.w, http.StatusOK, q.userOf(*u)) // nothing modelled changed
+		return
+	}
 	q.replaceUser(id, a)
 }
 
@@ -400,17 +409,30 @@ func userAttr(a *UserAttrs, path string, op OpKind, v json.RawMessage) bool {
 			}
 			return true
 		}
-		var es []email
-		if json.Unmarshal(v, &es) != nil {
-			var s string
-			if json.Unmarshal(v, &s) != nil {
-				return false
-			}
-			es = []email{{Value: s, Primary: true}}
+		a.Email = primaryEmail(emailsOf(v))
+		if a.Email == "" && !isNull(v) {
+			return false
 		}
-		a.Email = primaryEmail(es)
 	}
 	return true
+}
+
+// emailsOf reads an emails value: an array, one object or a bare
+// address (emails[...].value); nil when it is none of them.
+func emailsOf(v json.RawMessage) []email {
+	var es []email
+	if json.Unmarshal(v, &es) == nil {
+		return es
+	}
+	var e email
+	if json.Unmarshal(v, &e) == nil && e.Value != "" {
+		return []email{e}
+	}
+	var s string
+	if json.Unmarshal(v, &s) == nil && s != "" {
+		return []email{{Value: s, Primary: true}}
+	}
+	return nil
 }
 
 // emailTargeted reports whether a remove of path reaches the one stored
@@ -432,7 +454,7 @@ func emailTargeted(path, cur string) bool {
 	case "value":
 		return strings.EqualFold(f.val, cur)
 	case "type":
-		return f.val == "work"
+		return strings.EqualFold(f.val, "work")
 	case "primary":
 		return f.val == "true"
 	}
@@ -621,21 +643,34 @@ func (q *req) patchGroup(id string) {
 				return
 			}
 			for _, k := range sortedKeys(attrs) {
-				st, msg := groupStep(attrName(k, SchemaGroup), verb, attrs[k])
-				if msg != "" {
-					fail(q.w, http.StatusBadRequest, TypeInvalidValue, msg)
+				st, e := groupStep(attrName(k, SchemaGroup), verb, attrs[k])
+				if e != nil {
+					WriteError(q.w, e)
 					return
 				}
 				ops = append(ops, st...)
 			}
 			continue
 		}
-		st, msg := groupStep(attrName(o.Path, SchemaGroup), verb, o.Value)
-		if msg != "" {
-			fail(q.w, http.StatusBadRequest, TypeInvalidPath, msg)
+		st, e := groupStep(attrName(o.Path, SchemaGroup), verb, o.Value)
+		if e != nil {
+			WriteError(q.w, e)
 			return
 		}
 		ops = append(ops, st...)
+	}
+	if len(ops) == 0 {
+		// nothing modelled changes: answer with the group as it is
+		p, err := q.s.Directory.FindGroups(q.ctx, GroupQuery{ID: id, NoMembers: q.noMembers(), Limit: 1})
+		if err == nil && len(p.Groups) == 0 {
+			err = notFound()
+		}
+		if err != nil {
+			q.fail(err)
+			return
+		}
+		writeJSON(q.w, http.StatusOK, q.groupOf(p.Groups[0]))
+		return
 	}
 	q.updateGroup(id, ops)
 }
@@ -661,50 +696,54 @@ func sortedKeys(m map[string]json.RawMessage) []string {
 	return ks
 }
 
-// groupStep is the update step of one PATCH path (lowered); msg is
-// the error of a malformed one. Unmodelled attributes give no step.
-func groupStep(path string, verb OpKind, v json.RawMessage) (ops []GroupOp, msg string) {
-	if isNull(v) && verb != OpRemove && path != "members" {
+// groupStep is the update step of one PATCH path (attribute part
+// lowered); e is the error of a malformed one. Unmodelled attributes
+// give no step.
+func groupStep(path string, verb OpKind, v json.RawMessage) (ops []GroupOp, e *Error) {
+	bad := func(typ, m string) *Error { return &Error{Status: http.StatusBadRequest, Type: typ, Detail: m} }
+	if isNull(v) && path != "members" {
 		verb = OpRemove
 	}
 	switch {
 	case path == "displayname":
 		var name string
 		if verb == OpRemove || json.Unmarshal(v, &name) != nil || name == "" {
-			return nil, "displayName is required"
+			return nil, bad(TypeInvalidValue, "displayName is required")
 		}
-		return []GroupOp{{Op: OpReplace, Path: PathDisplayName, Value: name}}, ""
+		return []GroupOp{{Op: OpReplace, Path: PathDisplayName, Value: name}}, nil
 	case path == "externalid":
 		var s string
 		if verb != OpRemove && json.Unmarshal(v, &s) != nil {
-			return nil, "externalId"
+			return nil, bad(TypeInvalidValue, "externalId is not a string")
 		}
-		return []GroupOp{{Op: OpReplace, Path: PathExternalID, Value: s}}, ""
+		return []GroupOp{{Op: OpReplace, Path: PathExternalID, Value: s}}, nil
 	case path == "members":
 		var ms []member
 		if !isNull(v) && json.Unmarshal(v, &ms) != nil {
-			return nil, "members"
+			return nil, bad(TypeInvalidValue, "members is not a list of members")
 		}
 		step := GroupOp{Op: verb, Path: PathMembers, Members: memberIDs(ms)}
 		if verb == OpRemove && len(ms) == 0 {
 			step.Op = OpReplace // remove without a value removes every member (RFC 7644 §3.5.2.2)
 		}
-		return []GroupOp{step}, ""
+		return []GroupOp{step}, nil
 	case strings.HasPrefix(path, "members["):
-		if verb != OpRemove {
-			return nil, "unsupported path " + path
-		}
-		sel, ok := strings.CutSuffix(path[len("members["):], "]")
+		sel, sub, ok := strings.Cut(path[len("members["):], "]")
 		if !ok {
-			return nil, "unsupported path " + path
+			return nil, bad(TypeInvalidPath, "unsupported path "+path)
 		}
 		f, err := parseFilter(sel, "")
-		if err != nil || f.attr != "value" || f.member != "" {
-			return nil, "unsupported path " + path
+		if err != nil || f.member != "" {
+			return nil, bad(TypeInvalidPath, "unsupported path "+path)
 		}
-		return []GroupOp{{Op: OpRemove, Path: PathMembers, Members: []string{f.val}}}, ""
+		// only removing a member by value changes anything; sub-attributes
+		// of a member are not modelled
+		if verb != OpRemove || f.attr != "value" || sub != "" && !strings.EqualFold(sub, ".value") {
+			return nil, nil
+		}
+		return []GroupOp{{Op: OpRemove, Path: PathMembers, Members: []string{f.val}}}, nil
 	}
-	return nil, ""
+	return nil, nil
 }
 
 func (q *req) listGroups() {
@@ -768,33 +807,60 @@ func parseFilter(s, res string) (filterTerm, error) {
 	if s == "" {
 		return filterTerm{}, nil
 	}
-	var f filterTerm
-	if i := strings.Index(strings.ToLower(s), " and "); i >= 0 {
-		m, ok := strings.CutSuffix(strings.TrimSpace(s[i+len(" and "):]), "]")
-		if !ok || len(m) < len("members[") || !strings.EqualFold(m[:len("members[")], "members[") {
-			return f, errBadFilter
-		}
-		inner, err := parseFilter(m[len("members["):], "")
-		if err != nil || inner.attr != "value" || inner.member != "" {
-			return f, errBadFilter
-		}
-		f.member, s = inner.val, s[:i]
-	}
 	a, rest, ok := strings.Cut(s, " ")
+	if !ok || strings.ContainsAny(a, "[]()\"") {
+		return filterTerm{}, errBadFilter
+	}
+	opr, rest, ok := strings.Cut(strings.TrimLeft(rest, " "), " ")
+	if !ok || !strings.EqualFold(opr, "eq") {
+		return filterTerm{}, errBadFilter
+	}
+	val, rest, ok := jsonString(strings.TrimLeft(rest, " "))
 	if !ok {
-		return f, errBadFilter
+		return filterTerm{}, errBadFilter
 	}
-	opr, v, ok := strings.Cut(strings.TrimLeft(rest, " "), " ")
-	v = strings.TrimSpace(v)
-	if !ok || !strings.EqualFold(opr, "eq") || strings.ContainsAny(a, "[]()") || !strings.HasPrefix(v, `"`) {
-		return f, errBadFilter
+	f := filterTerm{attr: attrName(a, res), val: val}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return f, nil
 	}
-	uq, err := strconv.Unquote(v)
-	if err != nil {
-		return f, errBadFilter
+	const and, mem = "and ", "members["
+	if len(rest) < len(and) || !strings.EqualFold(rest[:len(and)], and) {
+		return filterTerm{}, errBadFilter
 	}
-	f.attr, f.val = attrName(a, res), uq
+	rest = strings.TrimLeft(rest[len(and):], " ")
+	inner, ok := strings.CutSuffix(rest, "]")
+	if !ok || len(inner) < len(mem) || !strings.EqualFold(inner[:len(mem)], mem) {
+		return filterTerm{}, errBadFilter
+	}
+	m, err := parseFilter(inner[len(mem):], "")
+	if err != nil || m.attr != "value" || m.member != "" {
+		return filterTerm{}, errBadFilter
+	}
+	f.member = m.val
 	return f, nil
+}
+
+// jsonString decodes the JSON string literal that s starts with and
+// returns the rest of s.
+func jsonString(s string) (val, rest string, ok bool) {
+	if !strings.HasPrefix(s, `"`) {
+		// a boolean literal: primary eq true
+		tok, rest, _ := strings.Cut(s, " ")
+		return tok, rest, tok == "true" || tok == "false"
+	}
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			if json.Unmarshal([]byte(s[:i+1]), &val) != nil {
+				return "", "", false
+			}
+			return val, s[i+1:], true
+		}
+	}
+	return "", "", false
 }
 
 // paging reads startIndex (1-based; less than 1 is 1) and count

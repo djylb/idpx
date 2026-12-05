@@ -41,8 +41,12 @@ type errBody struct {
 	Detail   string   `json:"detail,omitempty"`
 }
 
-// WriteError writes e as a SCIM error response.
+// WriteError writes e as a SCIM error response; a Status that is not
+// an HTTP error status is written as 500.
 func WriteError(w http.ResponseWriter, e *Error) {
+	if e.Status < 400 || e.Status > 599 {
+		e = &Error{Status: http.StatusInternalServerError, Type: e.Type, Detail: e.Detail}
+	}
 	writeJSON(w, e.Status, errBody{Schemas: []string{SchemaError}, Status: strconv.Itoa(e.Status), ScimType: e.Type, Detail: e.Detail})
 }
 

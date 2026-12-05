@@ -317,7 +317,7 @@ func TestGroupPatchOrder(t *testing.T) {
 	if code, _ = do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"add","path":"members","value":[{"value":"e-5"}]},{"op":"move","path":"members"}]}`); code != 400 || len(d.updates) != 1 {
 		t.Fatalf("bad op %d, %d updates", code, len(d.updates))
 	}
-	if code, _ = do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"remove","path":"members[display eq \"x\"]"}]}`); code != 400 || len(d.updates) != 1 {
+	if code, _ = do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"remove","path":"members[value eq x]"}]}`); code != 400 || len(d.updates) != 1 {
 		t.Fatalf("bad member path %d", code)
 	}
 }
@@ -407,5 +407,54 @@ func TestWriteError(t *testing.T) {
 	WriteError(w, &Error{Status: http.StatusUnauthorized, Detail: "bearer token required"})
 	if w.Code != 401 || w.Body.String() != `{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"401","detail":"bearer token required"}`+"\n" {
 		t.Fatalf("got %d %q", w.Code, w.Body.String())
+	}
+}
+
+// TestReviewEdges covers filter values with " and " and escapes,
+// member ids keeping their case, out-of-range error statuses and
+// single-object emails.
+func TestReviewEdges(t *testing.T) {
+	for _, tc := range []struct {
+		in    string
+		f     filterTerm
+		error bool
+	}{
+		{`displayName eq "Sales and Marketing"`, filterTerm{attr: "displayname", val: "Sales and Marketing"}, false},
+		{`displayName eq "a\/b \"q\""`, filterTerm{attr: "displayname", val: `a/b "q"`}, false},
+		{`id eq "g" AND members[value eq "U1"]`, filterTerm{attr: "id", val: "g", member: "U1"}, false},
+		{`urn:ietf:params:scim:schemas:core:2.0:Group:displayName eq "x"`, filterTerm{attr: "displayname", val: "x"}, false},
+		{`primary eq true`, filterTerm{attr: "primary", val: "true"}, false},
+		{`displayName eq "\x41"`, filterTerm{}, true},
+		{`displayName eq "x" or id eq "y"`, filterTerm{}, true},
+		{`displayName co "x"`, filterTerm{}, true},
+	} {
+		f, err := parseFilter(tc.in, SchemaGroup)
+		if (err != nil) != tc.error || f != tc.f {
+			t.Errorf("%s: %+v %v", tc.in, f, err)
+		}
+	}
+	d, h := newServer()
+	d.groups["g"] = Group{ID: "g", GroupAttrs: GroupAttrs{DisplayName: "staff", Members: []string{"00uAbC", "00uabc"}}}
+	if code, _ := do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"remove","path":"members[value eq \"00uAbC\"]"},
+		{"op":"replace","path":"members[value eq \"00uabc\"].display","value":"x"}]}`); code != 200 || !slices.Equal(d.groups["g"].Members, []string{"00uabc"}) {
+		t.Fatalf("member case %d %+v", code, d.groups["g"])
+	}
+	if code, m := do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"replace","path":"displayName","value":7}]}`); code != 400 || m["scimType"] != TypeInvalidValue {
+		t.Fatalf("bad value type %d %v", code, m)
+	}
+	if code, _ := do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"replace","path":"title","value":"x"}]}`); code != 200 || len(d.updates) != 1 {
+		t.Fatalf("no-op patch wrote: %d %d", code, len(d.updates))
+	}
+	d.users["u"] = User{ID: "u", UserAttrs: UserAttrs{UserName: "ann"}}
+	if code, _ := do(t, h, "PATCH", "Users/u", `{"Operations":[{"op":"add","path":"emails","value":{"value":"a@b","primary":true}}]}`); code != 200 || d.users["u"].Email != "a@b" {
+		t.Fatalf("email object %d %+v", code, d.users["u"])
+	}
+	if code, _ := do(t, h, "PATCH", "Users/u", `{"Operations":[{"op":"remove","path":"emails[primary eq true]"}]}`); code != 200 || d.users["u"].Email != "" {
+		t.Fatalf("email primary remove %d %+v", code, d.users["u"])
+	}
+	w := httptest.NewRecorder()
+	WriteError(w, &Error{Detail: "x"})
+	if w.Code != 500 || !strings.Contains(w.Body.String(), `"status":"500"`) {
+		t.Fatalf("zero status %d %q", w.Code, w.Body.String())
 	}
 }
