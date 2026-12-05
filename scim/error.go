@@ -21,6 +21,12 @@ func (e *Error) Error() string {
 	return "scim: " + e.Detail
 }
 
+// PreconditionFailed is the error of a Conditional write whose version
+// is not the stored one (412).
+func PreconditionFailed() *Error {
+	return &Error{Status: http.StatusPreconditionFailed, Detail: "version mismatch"}
+}
+
 // scimType values (RFC 7644 §3.12).
 const (
 	TypeInvalidFilter = "invalidFilter"

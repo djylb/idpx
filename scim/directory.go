@@ -1,8 +1,14 @@
 // Package scim is a SCIM 2.0 service provider (RFC 7643, RFC 7644) for
 // the core User and Group resources. A Server decodes and encodes the
-// protocol (resources, eq filters, offset paging, PATCH, discovery and
-// errors) and keeps no state: every read and write goes to a Directory
-// supplied by the application, which also owns ids and authentication.
+// protocol (resources, filters, offset paging, PATCH, ETags, discovery
+// and errors) and keeps no state: every read and write goes to a
+// Directory supplied by the application, which also owns ids, versions
+// and authentication.
+//
+// Filters use the full grammar of RFC 7644 §3.4.2.2. The Server hands
+// a Directory at most one attribute equality to select by (the query
+// fields below) and evaluates the whole filter itself; a filter that is
+// not just that equality makes it read every page of the selection.
 //
 // Attributes the package does not model (name, title, enterprise
 // extension attributes and so on) are accepted and ignored on writes.
@@ -22,14 +28,15 @@ import (
 // break a uniqueness rule (such as a taken userName or externalId)
 // return Status 409 with Type TypeUniqueness.
 type Directory interface {
-	// FindUsers returns the users matching q, at most q.Limit, after
-	// the q.After cursor. An unknown id is an empty page.
+	// FindUsers returns the users matching q, at most q.Limit (0: a
+	// page size of the directory's choosing), after the q.After cursor.
+	// An unknown id is an empty page.
 	FindUsers(ctx context.Context, q UserQuery) (UserPage, error)
 	// CreateUser stores a new user and assigns its id.
 	CreateUser(ctx context.Context, a UserAttrs) (User, error)
 	// ReplaceUser replaces the attributes of the user id. PATCH reads
-	// the user and replaces it, so concurrent PATCHes of one user are
-	// last-write-wins.
+	// the user and replaces it, so without Conditional concurrent
+	// PATCHes of one user are last-write-wins.
 	ReplaceUser(ctx context.Context, id string, a UserAttrs) (User, error)
 	// DeleteUser removes the user id.
 	DeleteUser(ctx context.Context, id string) error
@@ -56,6 +63,9 @@ type User struct {
 	Created      time.Time // zero: not reported
 	LastModified time.Time // zero: not reported
 	ID           string
+	// Version is opaque, changes with every write and holds no double
+	// quote; empty: none (no ETag).
+	Version string
 	UserAttrs
 }
 
@@ -66,7 +76,23 @@ type UserQuery struct {
 	ExternalID string
 	UserName   string // compared case-insensitively (RFC 7643 §4.1.1)
 	After      string // the Next cursor of the previous page
-	Limit      int    // at least 1
+	Limit      int    // 0: the directory's page size
+}
+
+// Conditional is implemented by a Directory that versions its resources
+// (User.Version, Group.Version) and so supports ETags (RFC 7644 §3.14).
+// Each method acts like its Directory counterpart, but only while the
+// stored version is version; otherwise it changes nothing and returns
+// PreconditionFailed().
+//
+// The Server answers If-Match and If-None-Match with it, and also
+// writes a user PATCH (read, apply, replace) conditionally, rereading
+// on a conflict, so concurrent PATCHes of one user do not lose updates.
+type Conditional interface {
+	ReplaceUserIf(ctx context.Context, id, version string, a UserAttrs) (User, error)
+	DeleteUserIf(ctx context.Context, id, version string) error
+	UpdateGroupIf(ctx context.Context, id, version string, ops []GroupOp) (Group, error)
+	DeleteGroupIf(ctx context.Context, id, version string) error
 }
 
 // UserPage is one page of users. Total counts every match; Next is
@@ -90,6 +116,7 @@ type Group struct {
 	Created      time.Time // zero: not reported
 	LastModified time.Time // zero: not reported
 	ID           string
+	Version      string // like User.Version
 	GroupAttrs
 }
 

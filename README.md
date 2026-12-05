@@ -7,7 +7,8 @@ service provider and an in-memory device authorization broker. Requires Go 1.26.
 | --- | --- |
 | `github.com/djylb/idpx/oidc` | Discovery, cached signing keys, authorization code with PKCE, ID tokens, UserInfo and back-channel logout |
 | `github.com/djylb/idpx/ldap` | StartTLS and LDAPS, simple binds, user and group lookups, paged directory reads |
-| `github.com/djylb/idpx/scim` | SCIM 2.0 Users and Groups endpoints (RFC 7644) over an application-supplied directory: eq filters, offset paging, PATCH and discovery |
+| `github.com/djylb/idpx/scim` | SCIM 2.0 Users and Groups endpoints (RFC 7644) over an application-supplied directory: full filter grammar, offset paging, PATCH, ETags and discovery |
+| `github.com/djylb/idpx/scim/scimtest` | In-memory SCIM directory and a conformance check for application directories |
 | `github.com/djylb/idpx/devicegrant` | Short-code device authorization with approval from a second terminal and one-time grant collection |
 | `github.com/djylb/idpx/oidc/oidctest` | In-process OpenID Connect provider double for tests |
 | `github.com/djylb/idpx/ldap/ldaptest` | In-memory LDAPv3 directory double for tests |

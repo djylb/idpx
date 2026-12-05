@@ -37,6 +37,9 @@ func pageOf[T any](items map[string]T, keep func(T) bool, after string, limit in
 		i++
 	}
 	keys = keys[i:]
+	if limit == 0 {
+		limit = memPage
+	}
 	n := min(limit, memPage, len(keys))
 	out := make([]T, 0, n)
 	for _, k := range keys[:n] {
@@ -207,8 +210,8 @@ func TestUsers(t *testing.T) {
 	if code, m = do(t, h, "PUT", "Users/id1", `{"userName":"ann3"}`); code != 200 || m["externalId"] != nil || m["active"] != true {
 		t.Fatalf("put %d %v", code, m)
 	}
-	if code, m = do(t, h, "GET", `Users?filter=title+eq+"x"`, ""); code != 400 || m["scimType"] != TypeInvalidFilter {
-		t.Fatalf("unsupported filter %d %v", code, m)
+	if code, m = do(t, h, "GET", `Users?filter=title+eq+"x"`, ""); code != 200 || m["totalResults"].(float64) != 0 {
+		t.Fatalf("unmodelled attribute filter %d %v", code, m)
 	}
 	if code, _ = do(t, h, "DELETE", "Users/id1", ""); code != 204 {
 		t.Fatalf("delete %d", code)
@@ -222,7 +225,7 @@ func TestUsers(t *testing.T) {
 	if code, _ = do(t, h, "POST", "Users", "{"); code != 400 {
 		t.Fatalf("bad json %d", code)
 	}
-	if code, _ = do(t, h, "POST", "Users", `{"userName":"`+strings.Repeat("a", bodyMax)+`"}`); code != 413 {
+	if code, _ = do(t, h, "POST", "Users", `{"userName":"`+strings.Repeat("a", DefaultMaxBody)+`"}`); code != 413 {
 		t.Fatalf("too large %d", code)
 	}
 	if code, _ = do(t, h, "DELETE", "Users", ""); code != 405 {
@@ -266,8 +269,8 @@ func TestGroups(t *testing.T) {
 			t.Fatalf("member %s: %d %v", member, code, m)
 		}
 	}
-	if code, _ = do(t, h, "GET", `Groups?filter=displayName+eq+"x"+and+members[value+eq+"e"]`, ""); code != 400 {
-		t.Fatalf("member filter without id %d", code)
+	if code, m = do(t, h, "GET", `Groups?excludedAttributes=members&filter=displayName+sw+"STA"+and+members[value+eq+"e-2"]`, ""); code != 200 || m["totalResults"] != 1.0 {
+		t.Fatalf("member filter without id %d %v", code, m)
 	}
 	if code, _ = do(t, h, "PATCH", "Groups/none", `{"Operations":[]}`); code != 404 {
 		t.Fatalf("patch missing %d", code)
@@ -334,7 +337,11 @@ func TestPaging(t *testing.T) {
 		query string
 		ids   []string
 	}{
-		{"", []string{"u0", "u1", "u2", "u3", "u4", "u5", "u6"}},
+		{"", []string{"u0", "u1"}}, // the directory's page size
+		{"?startIndex=4", []string{"u3", "u4"}},
+		{"?count=100", []string{"u0", "u1", "u2", "u3", "u4", "u5", "u6"}},
+		{`?filter=userName+gt+"u2"+and+not(userName+eq+"u5")&count=3`, []string{"u3", "u4", "u6"}},
+		{`?filter=userName+gt+"u2"&startIndex=2&count=2`, []string{"u4", "u5"}},
 		{"?startIndex=3&count=3", []string{"u2", "u3", "u4"}},
 		{"?startIndex=0&count=2", []string{"u0", "u1"}},
 		{"?startIndex=7&count=5", []string{"u6"}},
@@ -348,7 +355,8 @@ func TestPaging(t *testing.T) {
 		for _, r := range m["Resources"].([]any) {
 			ids = append(ids, r.(map[string]any)["id"].(string))
 		}
-		if code != 200 || !slices.Equal(ids, tc.ids) || int(m["itemsPerPage"].(float64)) != len(ids) {
+		if code != 200 || !slices.Equal(ids, tc.ids) || int(m["itemsPerPage"].(float64)) != len(ids) ||
+			strings.Contains(tc.query, "gt") && m["totalResults"] != map[bool]float64{true: 3, false: 4}[strings.Contains(tc.query, "not")] {
 			t.Fatalf("%s: %d %v", tc.query, code, m)
 		}
 	}
@@ -365,9 +373,9 @@ func TestResponseBytes(t *testing.T) {
 	}{
 		{"Users?startIndex=2&count=1", 200, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":1,"startIndex":2,"itemsPerPage":0,"Resources":[]}`},
 		{"Groups?count=0", 200, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":1,"startIndex":1,"itemsPerPage":0,"Resources":[]}`},
-		{"Groups?filter=unsupported+eq+%22x%22", 400, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"400","scimType":"invalidFilter","detail":"unsupported filter"}`},
-		{"Users?filter=malformed", 400, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"400","scimType":"invalidFilter","detail":"unsupported filter"}`},
-		{"Users?filter=userName+eq+bare", 400, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"400","scimType":"invalidFilter","detail":"unsupported filter"}`},
+		{"Groups?filter=unknown+eq+%22x%22", 200, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":0,"startIndex":1,"itemsPerPage":0,"Resources":[]}`},
+		{"Users?filter=malformed", 400, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"400","scimType":"invalidFilter","detail":"invalid filter"}`},
+		{"Users?filter=userName+eq+bare", 400, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"400","scimType":"invalidFilter","detail":"invalid filter"}`},
 		{"Nope", 404, `{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"404","detail":"unknown resource"}`},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
@@ -410,29 +418,9 @@ func TestWriteError(t *testing.T) {
 	}
 }
 
-// TestReviewEdges covers filter values with " and " and escapes,
-// member ids keeping their case, out-of-range error statuses and
+// TestReviewEdges covers member ids keeping their case, out-of-range error statuses and
 // single-object emails.
 func TestReviewEdges(t *testing.T) {
-	for _, tc := range []struct {
-		in    string
-		f     filterTerm
-		error bool
-	}{
-		{`displayName eq "Sales and Marketing"`, filterTerm{attr: "displayname", val: "Sales and Marketing"}, false},
-		{`displayName eq "a\/b \"q\""`, filterTerm{attr: "displayname", val: `a/b "q"`}, false},
-		{`id eq "g" AND members[value eq "U1"]`, filterTerm{attr: "id", val: "g", member: "U1"}, false},
-		{`urn:ietf:params:scim:schemas:core:2.0:Group:displayName eq "x"`, filterTerm{attr: "displayname", val: "x"}, false},
-		{`primary eq true`, filterTerm{attr: "primary", val: "true"}, false},
-		{`displayName eq "\x41"`, filterTerm{}, true},
-		{`displayName eq "x" or id eq "y"`, filterTerm{}, true},
-		{`displayName co "x"`, filterTerm{}, true},
-	} {
-		f, err := parseFilter(tc.in, SchemaGroup)
-		if (err != nil) != tc.error || f != tc.f {
-			t.Errorf("%s: %+v %v", tc.in, f, err)
-		}
-	}
 	d, h := newServer()
 	d.groups["g"] = Group{ID: "g", GroupAttrs: GroupAttrs{DisplayName: "staff", Members: []string{"00uAbC", "00uabc"}}}
 	if code, _ := do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"remove","path":"members[value eq \"00uAbC\"]"},
@@ -448,6 +436,10 @@ func TestReviewEdges(t *testing.T) {
 	d.users["u"] = User{ID: "u", UserAttrs: UserAttrs{UserName: "ann"}}
 	if code, _ := do(t, h, "PATCH", "Users/u", `{"Operations":[{"op":"add","path":"emails","value":{"value":"a@b","primary":true}}]}`); code != 200 || d.users["u"].Email != "a@b" {
 		t.Fatalf("email object %d %+v", code, d.users["u"])
+	}
+	if code, _ := do(t, h, "PATCH", "Users/u", `{"Operations":[{"op":"replace","path":"emails[type eq \"home\"].value","value":"h@b"},
+		{"op":"remove","path":"emails.display"},{"op":"replace","path":"emails[type eq \"work\"].primary","value":true}]}`); code != 200 || d.users["u"].Email != "a@b" {
+		t.Fatalf("email untargeted %d %+v", code, d.users["u"])
 	}
 	if code, _ := do(t, h, "PATCH", "Users/u", `{"Operations":[{"op":"remove","path":"emails[primary eq true]"}]}`); code != 200 || d.users["u"].Email != "" {
 		t.Fatalf("email primary remove %d %+v", code, d.users["u"])
