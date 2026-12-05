@@ -155,47 +155,69 @@ func do(t *testing.T, h http.Handler, method, path, body string) (int, map[strin
 }
 
 // TestUsers follows a client's user life cycle: filter probe, create,
-// conflict, PATCH with a string boolean, PATCH without a path, delete.
+// conflict, PATCH with a string boolean and unmodelled attributes,
+// PATCH without a path, delete.
 func TestUsers(t *testing.T) {
 	d, h := newServer()
 	code, m := do(t, h, "GET", `Users?filter=userName+eq+"ann@corp.example"`, "")
 	if code != 200 || m["totalResults"].(float64) != 0 {
 		t.Fatalf("probe %d %v", code, m)
 	}
-	code, m = do(t, h, "POST", "Users", `{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"externalId":"e-1",
-		"userName":"ann@corp.example","active":true,"emails":[{"type":"home","value":"x@y"},{"primary":true,"type":"work","value":"ann@corp.example"}]}`)
-	if code != 201 || m["id"] != "e-1" || m["userName"] != "ann@corp.example" || d.users["e-1"].Email != "ann@corp.example" ||
-		m["meta"].(map[string]any)["location"] != "https://idp.example/scim/v2/Users/e-1" {
-		t.Fatalf("create %d %v", code, m)
+	r := httptest.NewRequestWithContext(t.Context(), "POST", "https://idp.example/scim/v2/Users", strings.NewReader(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"externalId":"e-1",
+		"userName":"ann@corp.example","active":null,"name":{"givenName":"Ann"},"emails":[{"type":"home","value":"x@y"},{"primary":true,"type":"work","value":"ann@corp.example"}]}`))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	_ = json.Unmarshal(w.Body.Bytes(), &m)
+	if w.Code != 201 || m["id"] != "id1" || m["externalId"] != "e-1" || m["active"] != true || d.users["id1"].Email != "ann@corp.example" ||
+		w.Header().Get("Location") != "https://idp.example/scim/v2/Users/id1" || m["meta"].(map[string]any)["location"] != w.Header().Get("Location") {
+		t.Fatalf("create %d %v %v", w.Code, m, w.Header())
 	}
 	if code, m = do(t, h, "POST", "Users", `{"externalId":"e-1","userName":"x"}`); code != 409 || m["scimType"] != TypeUniqueness {
 		t.Fatalf("duplicate %d %v", code, m)
 	}
-	code, m = do(t, h, "PATCH", "Users/e-1", `{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
-		"Operations":[{"op":"Replace","path":"active","value":"False"}]}`)
-	if code != 200 || m["active"] != false || d.users["e-1"].UserName != "ann@corp.example" {
+	if code, m = do(t, h, "POST", "Users", `{"externalId":"e-2"}`); code != 400 || m["scimType"] != TypeInvalidValue {
+		t.Fatalf("no userName %d %v", code, m)
+	}
+	code, m = do(t, h, "PATCH", "Users/id1", `{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+		"Operations":[{"op":"Replace","path":"active","value":"False"},{"op":"replace","path":"name.givenName","value":"A"},
+		{"op":"add","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber","value":"7"},
+		{"op":"replace","path":"emails[type eq \"work\"].value","value":"ann@new.example"}]}`)
+	if code != 200 || m["active"] != false || d.users["id1"].UserName != "ann@corp.example" || d.users["id1"].Email != "ann@new.example" {
 		t.Fatalf("patch %d %v", code, m)
 	}
-	if code, m = do(t, h, "PATCH", "Users/e-1", `{"Operations":[{"op":"replace","value":{"active":true,"userName":"ann2"}}]}`); code != 200 || m["userName"] != "ann2" || m["active"] != true {
+	if code, m = do(t, h, "PATCH", "Users/id1", `{"Operations":[{"op":"replace","value":{"active":true,"urn:ietf:params:scim:schemas:core:2.0:User:userName":"ann2","title":"x"}},
+		{"op":"remove","path":"emails[type eq \"home\"]"}]}`); code != 200 || m["userName"] != "ann2" || m["active"] != true || d.users["id1"].Email == "" {
 		t.Fatalf("patch object %d %v", code, m)
 	}
-	if code, m = do(t, h, "PATCH", "Users/e-1", `{"Operations":[{"op":"replace","path":"title","value":"x"}]}`); code != 400 || m["scimType"] != TypeInvalidPath {
-		t.Fatalf("patch bad path %d %v", code, m)
+	if code, _ = do(t, h, "PATCH", "Users/id1", `{"Operations":[{"op":"remove","path":"emails[value eq \"ANN@new.example\"]"}]}`); code != 200 || d.users["id1"].Email != "" {
+		t.Fatalf("remove email %d %+v", code, d.users["id1"])
 	}
-	if code, m = do(t, h, "PUT", "Users/e-1", `{"userName":"taken"}`); code != 409 || m["detail"] != "in use" {
+	if code, m = do(t, h, "PATCH", "Users/id1", `{"Operations":[{"op":"replace","path":"active","value":"maybe"}]}`); code != 400 || m["scimType"] != TypeInvalidValue {
+		t.Fatalf("patch bad value %d %v", code, m)
+	}
+	if code, m = do(t, h, "PATCH", "Users/id1", `{"Operations":[{"op":"remove","path":"userName"}]}`); code != 400 || m["scimType"] != TypeInvalidValue {
+		t.Fatalf("patch required %d %v", code, m)
+	}
+	if code, m = do(t, h, "PATCH", "Users/id1", `{"Operations":[{"op":"move","path":"userName"}]}`); code != 400 || m["scimType"] != TypeInvalidSyntax {
+		t.Fatalf("patch op %d %v", code, m)
+	}
+	if code, m = do(t, h, "PUT", "Users/id1", `{"userName":"taken"}`); code != 409 || m["detail"] != "in use" {
 		t.Fatalf("directory error %d %v", code, m)
+	}
+	if code, m = do(t, h, "PUT", "Users/id1", `{"userName":"ann3"}`); code != 200 || m["externalId"] != nil || m["active"] != true {
+		t.Fatalf("put %d %v", code, m)
 	}
 	if code, m = do(t, h, "GET", `Users?filter=title+eq+"x"`, ""); code != 400 || m["scimType"] != TypeInvalidFilter {
 		t.Fatalf("unsupported filter %d %v", code, m)
 	}
-	if code, _ = do(t, h, "DELETE", "Users/e-1", ""); code != 204 {
+	if code, _ = do(t, h, "DELETE", "Users/id1", ""); code != 204 {
 		t.Fatalf("delete %d", code)
 	}
-	if code, m = do(t, h, "GET", "Users/e-1", ""); code != 404 || m["status"] != "404" || m["schemas"].([]any)[0] != SchemaError {
+	if code, m = do(t, h, "GET", "Users/id1", ""); code != 404 || m["status"] != "404" || m["schemas"].([]any)[0] != SchemaError {
 		t.Fatalf("gone %d %v", code, m)
 	}
-	if code, m = do(t, h, "POST", "Users", `{"userName":"gen"}`); code != 201 || m["id"] != strings.Repeat("07", idLen) || m["active"] != true {
-		t.Fatalf("generated id %d %v", code, m)
+	if code, _ = do(t, h, "PUT", "Users/id1", `{"userName":"x"}`); code != 404 {
+		t.Fatalf("put missing %d", code)
 	}
 	if code, _ = do(t, h, "POST", "Users", "{"); code != 400 {
 		t.Fatalf("bad json %d", code)
@@ -209,19 +231,27 @@ func TestUsers(t *testing.T) {
 	if code, _ = do(t, h, "GET", "Users/a/b", ""); code != 404 {
 		t.Fatalf("deep path %d", code)
 	}
+	d.users["a/b"] = User{ID: "a/b", UserAttrs: UserAttrs{UserName: "slash"}}
+	if code, m = do(t, h, "GET", "Users/a%2Fb", ""); code != 200 || m["userName"] != "slash" ||
+		m["meta"].(map[string]any)["location"] != "https://idp.example/scim/v2/Users/a%2Fb" {
+		t.Fatalf("escaped id %d %v", code, m)
+	}
 }
 
 // TestGroups: create with members, PATCH add/remove (filter path) and
-// rename, excludedAttributes, delete.
+// rename, excludedAttributes, the membership filter, PUT, delete.
 func TestGroups(t *testing.T) {
 	d, h := newServer()
-	code, m := do(t, h, "POST", "Groups", `{"displayName":"staff","members":[{"value":"e-1"}]}`)
-	if code != 201 || m["displayName"] != "staff" {
+	if code, m := do(t, h, "POST", "Groups", `{"members":[]}`); code != 400 || m["scimType"] != TypeInvalidValue {
+		t.Fatalf("no displayName %d %v", code, m)
+	}
+	code, m := do(t, h, "POST", "Groups", `{"displayName":"staff","externalId":"x-1","members":[{"value":"e-1"}]}`)
+	if code != 201 || m["displayName"] != "staff" || m["externalId"] != "x-1" {
 		t.Fatalf("create %d %v", code, m)
 	}
 	id := m["id"].(string)
 	code, _ = do(t, h, "PATCH", "Groups/"+id, `{"Operations":[{"op":"Add","path":"members","value":[{"value":"e-2"}]},
-		{"op":"Remove","path":"members[value eq \"e-1\"]"},{"op":"Replace","path":"displayName","value":"staff2"}]}`)
+		{"op":"Remove","path":"members[value eq \"e-1\"]"},{"op":"Replace","path":"displayName","value":"staff2"},{"op":"replace","path":"title","value":"x"}]}`)
 	if code != 200 {
 		t.Fatalf("patch %d", code)
 	}
@@ -231,10 +261,21 @@ func TestGroups(t *testing.T) {
 	if code, m = do(t, h, "GET", "Groups/"+id+"?excludedAttributes=members", ""); code != 200 || m["displayName"] != "staff2" || m["members"] != nil {
 		t.Fatalf("get %d %v", code, m)
 	}
+	for member, n := range map[string]float64{"e-2": 1, "e-1": 0} {
+		if code, m = do(t, h, "GET", `Groups?excludedAttributes=members&filter=id+eq+"`+id+`"+and+members[value+eq+"`+member+`"]`, ""); code != 200 || m["totalResults"] != n {
+			t.Fatalf("member %s: %d %v", member, code, m)
+		}
+	}
+	if code, _ = do(t, h, "GET", `Groups?filter=displayName+eq+"x"+and+members[value+eq+"e"]`, ""); code != 400 {
+		t.Fatalf("member filter without id %d", code)
+	}
 	if code, _ = do(t, h, "PATCH", "Groups/none", `{"Operations":[]}`); code != 404 {
 		t.Fatalf("patch missing %d", code)
 	}
-	if code, _ = do(t, h, "PUT", "Groups/"+id, `{"displayName":"s3","members":[]}`); code != 200 || len(d.groups[id].Members) != 0 {
+	if code, _ = do(t, h, "PATCH", "Groups/"+id, `{"Operations":[{"op":"remove","path":"displayName"}]}`); code != 400 {
+		t.Fatalf("remove displayName %d", code)
+	}
+	if code, _ = do(t, h, "PUT", "Groups/"+id, `{"displayName":"s3"}`); code != 200 || len(d.groups[id].Members) != 0 || d.groups[id].ExternalID != "" {
 		t.Fatalf("put %d %+v", code, d.groups[id])
 	}
 	if code, _ = do(t, h, "DELETE", "Groups/"+id, ""); code != 204 || len(d.groups) != 0 {
@@ -247,10 +288,10 @@ func TestGroups(t *testing.T) {
 // members remove become steps in place (RFC 7644 §3.5.2).
 func TestGroupPatchOrder(t *testing.T) {
 	d, h := newServer()
-	d.groups["g"] = Group{ID: "g", DisplayName: "staff", Members: []string{"e-1"}}
+	d.groups["g"] = Group{ID: "g", GroupAttrs: GroupAttrs{DisplayName: "staff", Members: []string{"e-1"}}}
 	code, m := do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"remove","path":"members[value eq \"e-1\"]"},
 		{"op":"add","path":"members","value":[{"value":"e-1"},{"value":"e-2"}]},{"op":"Remove","path":"members","value":[{"value":"e-2"}]},
-		{"op":"replace","value":{"displayName":"crew"}},{"op":"remove","path":"members"},{"op":"add","path":"members","value":[{"value":"e-3"}]},
+		{"op":"replace","value":{"members":[{"value":"e-9"}],"displayName":"crew"}},{"op":"remove","path":"members"},{"op":"add","path":"members","value":[{"value":"e-3"}]},
 		{"op":"add","value":{"members":[{"value":"e-4"}]}},{"op":"replace","path":"externalId","value":"x"}]}`)
 	if code != 200 || m["displayName"] != "crew" {
 		t.Fatalf("patch %d %v", code, m)
@@ -259,20 +300,25 @@ func TestGroupPatchOrder(t *testing.T) {
 		{Op: OpRemove, Path: PathMembers, Members: []string{"e-1"}},
 		{Op: OpAdd, Path: PathMembers, Members: []string{"e-1", "e-2"}},
 		{Op: OpRemove, Path: PathMembers, Members: []string{"e-2"}},
-		{Op: OpReplace, Path: PathDisplayName, DisplayName: "crew"},
+		{Op: OpReplace, Path: PathDisplayName, Value: "crew"},
+		{Op: OpReplace, Path: PathMembers, Members: []string{"e-9"}},
 		{Op: OpReplace, Path: PathMembers, Members: []string{}},
 		{Op: OpAdd, Path: PathMembers, Members: []string{"e-3"}},
 		{Op: OpAdd, Path: PathMembers, Members: []string{"e-4"}},
+		{Op: OpReplace, Path: PathExternalID, Value: "x"},
 	}
 	if len(d.updates) != 1 || !reflect.DeepEqual(d.updates[0], want) {
 		t.Fatalf("ops %+v", d.updates)
 	}
-	if g := d.groups["g"]; !slices.Equal(g.Members, []string{"e-3", "e-4"}) {
+	if g := d.groups["g"]; !slices.Equal(g.Members, []string{"e-3", "e-4"}) || g.ExternalID != "x" {
 		t.Fatalf("group %+v", g)
 	}
 	// a bad operation sends nothing
 	if code, _ = do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"add","path":"members","value":[{"value":"e-5"}]},{"op":"move","path":"members"}]}`); code != 400 || len(d.updates) != 1 {
 		t.Fatalf("bad op %d, %d updates", code, len(d.updates))
+	}
+	if code, _ = do(t, h, "PATCH", "Groups/g", `{"Operations":[{"op":"remove","path":"members[display eq \"x\"]"}]}`); code != 400 || len(d.updates) != 1 {
+		t.Fatalf("bad member path %d", code)
 	}
 }
 
@@ -311,7 +357,7 @@ func TestPaging(t *testing.T) {
 func TestResponseBytes(t *testing.T) {
 	d, h := newServer()
 	d.users["u"] = User{ID: "u", UserAttrs: UserAttrs{UserName: "ann"}}
-	d.groups["g"] = Group{ID: "g", DisplayName: "staff", Members: []string{"u"}}
+	d.groups["g"] = Group{ID: "g", GroupAttrs: GroupAttrs{DisplayName: "staff", Members: []string{"u"}}}
 	for _, tc := range []struct {
 		path string
 		code int
@@ -344,6 +390,15 @@ func TestDiscovery(t *testing.T) {
 		if code, m := do(t, h, "GET", p, ""); code != 200 || m["totalResults"].(float64) != 2 {
 			t.Fatalf("%s %d %v", p, code, m)
 		}
+	}
+	if code, m := do(t, h, "GET", "Schemas/"+SchemaGroup, ""); code != 200 || m["name"] != "Group" {
+		t.Fatalf("schema %d %v", code, m)
+	}
+	if code, m := do(t, h, "GET", "ResourceTypes/User", ""); code != 200 || m["endpoint"] != "/Users" {
+		t.Fatalf("resource type %d %v", code, m)
+	}
+	if code, _ := do(t, h, "GET", "ResourceTypes/Nope", ""); code != 404 {
+		t.Fatalf("unknown resource type %d", code)
 	}
 }
 

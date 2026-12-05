@@ -173,13 +173,13 @@ type meta struct {
 }
 
 type userRes struct {
+	Schemas    []string `json:"schemas"`
 	ID         string   `json:"id"`
 	ExternalID string   `json:"externalId,omitempty"`
 	UserName   string   `json:"userName"`
-	Schemas    []string `json:"schemas"`
+	Active     bool     `json:"active"`
 	Emails     []email  `json:"emails,omitempty"`
 	Meta       meta     `json:"meta"`
-	Active     bool     `json:"active"`
 }
 
 // userIn is a User body; Active is nil when absent or null (true).
@@ -478,10 +478,10 @@ type member struct {
 }
 
 type groupRes struct {
+	Schemas     []string `json:"schemas"`
 	ID          string   `json:"id"`
 	ExternalID  string   `json:"externalId,omitempty"`
 	DisplayName string   `json:"displayName"`
-	Schemas     []string `json:"schemas"`
 	Members     []member `json:"members,omitempty"`
 	Meta        meta     `json:"meta"`
 }
@@ -812,10 +812,10 @@ func paging(r *http.Request) (start, count int) {
 
 type listResp struct {
 	Schemas   []string `json:"schemas"`
-	Resources []any    `json:"Resources"`
 	Total     int      `json:"totalResults"`
 	Start     int      `json:"startIndex"`
 	PerPage   int      `json:"itemsPerPage"`
+	Resources []any    `json:"Resources"`
 }
 
 // list pages through the cursor-paged find from the start (SCIM pages
