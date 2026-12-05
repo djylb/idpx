@@ -2,12 +2,12 @@ package scim
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,35 +32,38 @@ const (
 	bodyMax      = 1 << 20
 	maxCount     = 1000
 	defaultCount = 100
-	idLen        = 16
 )
 
 // Server serves SCIM requests whose URL path is relative to the
 // service root ("/Users", "/Groups/{id}", "/ServiceProviderConfig",
 // ...); mount it with http.StripPrefix. A Server is safe for concurrent
 // use and cheap to build per request.
-//
-// A created resource's id is the externalId of the request, or a random
-// id when it has none.
 type Server struct {
 	Directory Directory
 	// Base is the absolute URL of the service root, without a trailing
-	// slash, for meta.location; empty leaves locations out.
+	// slash, for meta.location and the Location header; empty leaves
+	// them out.
 	Base string
-	// Rand makes generated ids; nil uses crypto/rand.
-	Rand io.Reader
 }
 
 type req struct {
-	s   *Server
+	ctx context.Context
 	w   http.ResponseWriter
 	r   *http.Request
-	ctx context.Context
+	s   *Server
 }
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	parts := strings.Split(strings.Trim(r.URL.EscapedPath(), "/"), "/")
+	for i, p := range parts {
+		u, err := url.PathUnescape(p)
+		if err != nil {
+			fail(w, http.StatusNotFound, "", "unknown resource")
+			return
+		}
+		parts[i] = u
+	}
 	if len(parts) > 2 || parts[0] == "" {
 		fail(w, http.StatusNotFound, "", "unknown resource")
 		return
@@ -70,14 +73,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id = parts[1]
 	}
 	q := &req{s: s, w: w, r: r, ctx: r.Context()}
-	get := r.Method == http.MethodGet && id == ""
+	get := r.Method == http.MethodGet
 	switch {
-	case res == "ServiceProviderConfig" && get:
+	case res == "ServiceProviderConfig" && get && id == "":
 		writeJSON(w, http.StatusOK, serviceProviderConfig)
 	case res == "ResourceTypes" && get:
-		writeJSON(w, http.StatusOK, fixedList(resourceTypes))
+		discovery(w, resourceTypes, id)
 	case res == "Schemas" && get:
-		writeJSON(w, http.StatusOK, fixedList(schemas))
+		discovery(w, schemas, id)
 	case res == "Users":
 		q.users(id)
 	case res == "Groups":
@@ -119,45 +122,39 @@ func (q *req) location(res, id string) string {
 	if q.s.Base == "" {
 		return ""
 	}
-	return q.s.Base + "/" + res + "/" + id
+	return q.s.Base + "/" + res + "/" + url.PathEscape(id)
 }
 
-func (s *Server) newID() (string, error) {
-	r := s.Rand
-	if r == nil {
-		r = rand.Reader
+// created writes a 201 with its Location header (RFC 7644 §3.3).
+func (q *req) created(loc string, v any) {
+	if loc != "" {
+		q.w.Header().Set("Location", loc)
 	}
-	b := make([]byte, idLen)
-	if _, err := io.ReadFull(r, b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
-// createID is the id of a resource created with externalId ext.
-func (q *req) createID(ext string, exists func(string) (bool, error)) (string, bool) {
-	if ext == "" {
-		id, err := q.s.newID()
-		if err != nil {
-			q.fail(err)
-			return "", false
-		}
-		return id, true
-	}
-	found, err := exists(ext)
-	if err != nil {
-		q.fail(err)
-		return "", false
-	}
-	if found {
-		fail(q.w, http.StatusConflict, TypeUniqueness, "resource exists")
-		return "", false
-	}
-	return ext, true
+	writeJSON(q.w, http.StatusCreated, v)
 }
 
 func methodNotAllowed(w http.ResponseWriter) {
 	fail(w, http.StatusMethodNotAllowed, "", "method not allowed")
+}
+
+func required(w http.ResponseWriter, attr string) {
+	fail(w, http.StatusBadRequest, TypeInvalidValue, attr+" is required")
+}
+
+// attrName lowers a PATCH path or filter attribute and drops the core
+// schema URN prefix of res.
+func attrName(a, res string) string {
+	a = strings.ToLower(a)
+	if rest, ok := strings.CutPrefix(a, strings.ToLower(res)+":"); ok {
+		return rest
+	}
+	return a
+}
+
+// isNull reports an absent or null PATCH value.
+func isNull(v json.RawMessage) bool {
+	t := strings.TrimSpace(string(v))
+	return t == "" || t == "null"
 }
 
 // --- Users ---
@@ -176,20 +173,20 @@ type meta struct {
 }
 
 type userRes struct {
-	Schemas    []string `json:"schemas"`
 	ID         string   `json:"id"`
 	ExternalID string   `json:"externalId,omitempty"`
 	UserName   string   `json:"userName"`
-	Active     bool     `json:"active"`
+	Schemas    []string `json:"schemas"`
 	Emails     []email  `json:"emails,omitempty"`
 	Meta       meta     `json:"meta"`
+	Active     bool     `json:"active"`
 }
 
-// userIn is a User body; Active is nil when absent (true on create).
+// userIn is a User body; Active is nil when absent or null (true).
 type userIn struct {
+	Active     *flex   `json:"active"`
 	ExternalID string  `json:"externalId"`
 	UserName   string  `json:"userName"`
-	Active     *flex   `json:"active"`
 	Emails     []email `json:"emails"`
 }
 
@@ -203,7 +200,8 @@ func (f *flex) UnmarshalJSON(b []byte) error {
 }
 
 func (in userIn) attrs() UserAttrs {
-	return UserAttrs{UserName: in.UserName, Email: primaryEmail(in.Emails), Active: in.Active == nil || bool(*in.Active)}
+	return UserAttrs{ExternalID: in.ExternalID, UserName: in.UserName, Email: primaryEmail(in.Emails),
+		Active: in.Active == nil || bool(*in.Active)}
 }
 
 func primaryEmail(es []email) string {
@@ -255,13 +253,16 @@ func (q *req) users(id string) {
 		if !q.body(&in) {
 			return
 		}
-		nid, ok := q.createID(in.ExternalID, func(ext string) (bool, error) {
-			p, err := q.s.Directory.FindUsers(q.ctx, UserQuery{ID: ext, Limit: 1})
-			return len(p.Users) > 0, err
-		})
-		if ok {
-			q.putUser(nid, in.attrs(), http.StatusCreated)
+		if in.UserName == "" {
+			required(q.w, "userName")
+			return
 		}
+		u, err := q.s.Directory.CreateUser(q.ctx, in.attrs())
+		if err != nil {
+			q.fail(err)
+			return
+		}
+		q.created(q.location("Users", u.ID), q.userOf(u))
 	case id == "":
 		methodNotAllowed(q.w)
 	case m == http.MethodGet:
@@ -276,11 +277,11 @@ func (q *req) users(id string) {
 		if !q.body(&in) {
 			return
 		}
-		if _, err := q.findUser(id); err != nil {
-			q.fail(err)
+		if in.UserName == "" {
+			required(q.w, "userName")
 			return
 		}
-		q.putUser(id, in.attrs(), http.StatusOK)
+		q.replaceUser(id, in.attrs())
 	case m == http.MethodPatch:
 		q.patchUser(id)
 	case m == http.MethodDelete:
@@ -294,13 +295,13 @@ func (q *req) users(id string) {
 	}
 }
 
-func (q *req) putUser(id string, a UserAttrs, status int) {
-	u, err := q.s.Directory.PutUser(q.ctx, id, a)
+func (q *req) replaceUser(id string, a UserAttrs) {
+	u, err := q.s.Directory.ReplaceUser(q.ctx, id, a)
 	if err != nil {
 		q.fail(err)
 		return
 	}
-	writeJSON(q.w, status, q.userOf(u))
+	writeJSON(q.w, http.StatusOK, q.userOf(u))
 }
 
 type patchOp struct {
@@ -322,6 +323,10 @@ func patchVerb(op string) (OpKind, bool) {
 	}
 }
 
+func badOp(w http.ResponseWriter) {
+	fail(w, http.StatusBadRequest, TypeInvalidSyntax, "unknown op")
+}
+
 // patchUser applies the operations to the stored user and replaces it.
 func (q *req) patchUser(id string) {
 	var pb patchBody
@@ -337,7 +342,7 @@ func (q *req) patchUser(id string) {
 	for _, o := range pb.Operations {
 		verb, ok := patchVerb(o.Op)
 		if !ok {
-			fail(q.w, http.StatusBadRequest, TypeInvalidValue, "unknown op")
+			badOp(q.w)
 			return
 		}
 		attrs := map[string]json.RawMessage{}
@@ -350,17 +355,25 @@ func (q *req) patchUser(id string) {
 			attrs[o.Path] = o.Value
 		}
 		for k, v := range attrs {
-			if !userAttr(&a, strings.ToLower(k), verb, v) {
-				fail(q.w, http.StatusBadRequest, TypeInvalidPath, "unsupported path "+k)
+			if !userAttr(&a, attrName(k, SchemaUser), verb, v) {
+				fail(q.w, http.StatusBadRequest, TypeInvalidValue, "bad value for "+k)
 				return
 			}
 		}
 	}
-	q.putUser(id, a, http.StatusOK)
+	if a.UserName == "" {
+		required(q.w, "userName")
+		return
+	}
+	q.replaceUser(id, a)
 }
 
-// userAttr applies one PATCH attribute; false: not supported.
+// userAttr applies one PATCH attribute; false: a malformed value.
+// Attributes the package does not model are ignored.
 func userAttr(a *UserAttrs, path string, op OpKind, v json.RawMessage) bool {
+	if isNull(v) {
+		op = OpRemove
+	}
 	switch {
 	case path == "active":
 		var f flex
@@ -375,10 +388,16 @@ func userAttr(a *UserAttrs, path string, op OpKind, v json.RawMessage) bool {
 		}
 		a.UserName = s
 	case path == "externalid":
-		// the id follows the externalId of the create and never changes
+		var s string
+		if op != OpRemove && json.Unmarshal(v, &s) != nil {
+			return false
+		}
+		a.ExternalID = s
 	case path == "emails" || strings.HasPrefix(path, "emails[") || strings.HasPrefix(path, "emails."):
 		if op == OpRemove {
-			a.Email = ""
+			if emailTargeted(path, a.Email) {
+				a.Email = ""
+			}
 			return true
 		}
 		var es []email
@@ -390,28 +409,53 @@ func userAttr(a *UserAttrs, path string, op OpKind, v json.RawMessage) bool {
 			es = []email{{Value: s, Primary: true}}
 		}
 		a.Email = primaryEmail(es)
-	default:
-		return false
 	}
 	return true
 }
 
-func (q *req) listUsers() {
-	var uq UserQuery
-	attr, val, ok := filter(q.r.URL.Query().Get("filter"))
-	switch {
-	case !ok:
-	case attr == "":
-	case attr == "username":
-		uq.UserName = val
-	case attr == "id":
-		uq.ID = val
-	case attr == "externalid":
-		uq.ExternalID = val
-	default:
-		ok = false
-	}
+// emailTargeted reports whether a remove of path reaches the one stored
+// (primary, work) email cur.
+func emailTargeted(path, cur string) bool {
+	sel, ok := strings.CutPrefix(path, "emails[")
 	if !ok {
+		return true // emails or emails.value
+	}
+	sel, _, ok = strings.Cut(sel, "]")
+	if !ok {
+		return false
+	}
+	f, err := parseFilter(sel, "")
+	if err != nil || f.member != "" {
+		return false
+	}
+	switch f.attr {
+	case "value":
+		return strings.EqualFold(f.val, cur)
+	case "type":
+		return f.val == "work"
+	case "primary":
+		return f.val == "true"
+	}
+	return false
+}
+
+func (q *req) listUsers() {
+	f, err := parseFilter(q.r.URL.Query().Get("filter"), SchemaUser)
+	var uq UserQuery
+	switch {
+	case err != nil || f.member != "":
+		err = errBadFilter
+	case f.attr == "":
+	case f.attr == "username":
+		uq.UserName = f.val
+	case f.attr == "id":
+		uq.ID = f.val
+	case f.attr == "externalid":
+		uq.ExternalID = f.val
+	default:
+		err = errBadFilter
+	}
+	if err != nil {
 		fail(q.w, http.StatusBadRequest, TypeInvalidFilter, "unsupported filter")
 		return
 	}
@@ -434,23 +478,23 @@ type member struct {
 }
 
 type groupRes struct {
-	Schemas     []string `json:"schemas"`
 	ID          string   `json:"id"`
 	ExternalID  string   `json:"externalId,omitempty"`
 	DisplayName string   `json:"displayName"`
+	Schemas     []string `json:"schemas"`
 	Members     []member `json:"members,omitempty"`
 	Meta        meta     `json:"meta"`
 }
 
 type groupIn struct {
-	ExternalID  string   `json:"externalId"`
-	DisplayName string   `json:"displayName"`
+	ExternalID  *string  `json:"externalId"`
+	DisplayName *string  `json:"displayName"`
 	Members     []member `json:"members"`
 }
 
 func (q *req) groupOf(g Group) groupRes {
 	r := groupRes{Schemas: []string{SchemaGroup}, ID: g.ID, ExternalID: g.ExternalID, DisplayName: g.DisplayName,
-		Meta: meta{ResourceType: "Group", Location: q.location("Groups", g.ID)}}
+		Meta: meta{ResourceType: "Group", Created: stamp(g.Created), LastModified: stamp(g.LastModified), Location: q.location("Groups", g.ID)}}
 	if !q.noMembers() {
 		for _, m := range g.Members {
 			r.Members = append(r.Members, member{Value: m})
@@ -462,29 +506,11 @@ func (q *req) groupOf(g Group) groupRes {
 // noMembers reports excludedAttributes=members.
 func (q *req) noMembers() bool {
 	for a := range strings.SplitSeq(q.r.URL.Query().Get("excludedAttributes"), ",") {
-		if strings.EqualFold(strings.TrimSpace(a), "members") {
+		if attrName(strings.TrimSpace(a), SchemaGroup) == "members" {
 			return true
 		}
 	}
 	return false
-}
-
-func (q *req) groupExists(id string) (bool, error) {
-	p, err := q.s.Directory.FindGroups(q.ctx, GroupQuery{ID: id, NoMembers: true, Limit: 1})
-	return len(p.Groups) > 0, err
-}
-
-// mustGroup writes 404 (or the error) and reports false when id is
-// not a group.
-func (q *req) mustGroup(id string) bool {
-	found, err := q.groupExists(id)
-	switch {
-	case err != nil:
-		q.fail(err)
-	case !found:
-		q.fail(notFound())
-	}
-	return err == nil && found
 }
 
 func memberIDs(ms []member) []string {
@@ -497,6 +523,13 @@ func memberIDs(ms []member) []string {
 	return out
 }
 
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
 func (q *req) groups(id string) {
 	m := q.r.Method
 	switch {
@@ -507,9 +540,16 @@ func (q *req) groups(id string) {
 		if !q.body(&in) {
 			return
 		}
-		if nid, ok := q.createID(in.ExternalID, q.groupExists); ok {
-			q.updateGroup(nid, in.ops(), http.StatusCreated)
+		if deref(in.DisplayName) == "" {
+			required(q.w, "displayName")
+			return
 		}
+		g, err := q.s.Directory.CreateGroup(q.ctx, GroupAttrs{ExternalID: deref(in.ExternalID), DisplayName: *in.DisplayName, Members: memberIDs(in.Members)})
+		if err != nil {
+			q.fail(err)
+			return
+		}
+		q.created(q.location("Groups", g.ID), q.groupOf(g))
 	case id == "":
 		methodNotAllowed(q.w)
 	case m == http.MethodGet:
@@ -524,10 +564,19 @@ func (q *req) groups(id string) {
 		writeJSON(q.w, http.StatusOK, q.groupOf(p.Groups[0]))
 	case m == http.MethodPut:
 		var in groupIn
-		if !q.body(&in) || !q.mustGroup(id) {
+		if !q.body(&in) {
 			return
 		}
-		q.updateGroup(id, in.ops(), http.StatusOK)
+		if deref(in.DisplayName) == "" {
+			required(q.w, "displayName")
+			return
+		}
+		// PUT replaces every writable attribute (RFC 7644 §3.5.1)
+		q.updateGroup(id, []GroupOp{
+			{Op: OpReplace, Path: PathDisplayName, Value: *in.DisplayName},
+			{Op: OpReplace, Path: PathExternalID, Value: deref(in.ExternalID)},
+			{Op: OpReplace, Path: PathMembers, Members: memberIDs(in.Members)},
+		})
 	case m == http.MethodPatch:
 		q.patchGroup(id)
 	case m == http.MethodDelete:
@@ -541,129 +590,160 @@ func (q *req) groups(id string) {
 	}
 }
 
-func (q *req) updateGroup(id string, ops []GroupOp, status int) {
+func (q *req) updateGroup(id string, ops []GroupOp) {
 	g, err := q.s.Directory.UpdateGroup(q.ctx, id, ops)
 	if err != nil {
 		q.fail(err)
 		return
 	}
-	writeJSON(q.w, status, q.groupOf(g))
-}
-
-// ops are the update steps of a whole group body (POST, PUT, PATCH
-// replace without a path): its name when given, then its members.
-func (in groupIn) ops() []GroupOp {
-	var ops []GroupOp
-	if in.DisplayName != "" {
-		ops = append(ops, GroupOp{Op: OpReplace, Path: PathDisplayName, DisplayName: in.DisplayName})
-	}
-	if in.Members != nil {
-		ops = append(ops, GroupOp{Op: OpReplace, Path: PathMembers, Members: memberIDs(in.Members)})
-	}
-	return ops
-}
-
-// memberPath reads members[value eq "x"]; false when path is not one.
-func memberPath(path string) (string, bool) {
-	l := strings.ToLower(path)
-	if !strings.HasPrefix(l, "members[") || !strings.HasSuffix(l, "]") {
-		return "", false
-	}
-	attr, val, ok := filter(path[len("members[") : len(path)-1])
-	return val, ok && attr == "value"
+	writeJSON(q.w, http.StatusOK, q.groupOf(g))
 }
 
 // patchGroup turns the PATCH operations into update steps in their
 // order and sends them as one UpdateGroup; a bad operation sends none.
 func (q *req) patchGroup(id string) {
 	var pb patchBody
-	if !q.body(&pb) || !q.mustGroup(id) {
+	if !q.body(&pb) {
 		return
 	}
 	var ops []GroupOp
-	bad := func(m string) { fail(q.w, http.StatusBadRequest, TypeInvalidPath, m) }
 	for _, o := range pb.Operations {
 		verb, ok := patchVerb(o.Op)
 		if !ok {
-			fail(q.w, http.StatusBadRequest, TypeInvalidValue, "unknown op")
+			badOp(q.w)
 			return
 		}
-		path := strings.ToLower(o.Path)
-		switch {
-		case path == "displayname" && verb != OpRemove:
-			var name string
-			if json.Unmarshal(o.Value, &name) != nil {
-				bad("displayName")
+		if o.Path == "" {
+			// a whole-resource value: each attribute is a step (§3.5.2)
+			var attrs map[string]json.RawMessage
+			if verb == OpRemove || json.Unmarshal(o.Value, &attrs) != nil {
+				fail(q.w, http.StatusBadRequest, TypeInvalidValue, "value is not an object")
 				return
 			}
-			ops = append(ops, GroupOp{Op: OpReplace, Path: PathDisplayName, DisplayName: name})
-		case path == "" && verb != OpRemove:
-			var in groupIn
-			if json.Unmarshal(o.Value, &in) != nil {
-				bad("value")
-				return
-			}
-			if verb == OpAdd && in.Members != nil {
-				// add without a path merges members (RFC 7644 §3.5.2.1)
-				if in.DisplayName != "" {
-					ops = append(ops, GroupOp{Op: OpReplace, Path: PathDisplayName, DisplayName: in.DisplayName})
+			for _, k := range sortedKeys(attrs) {
+				st, msg := groupStep(attrName(k, SchemaGroup), verb, attrs[k])
+				if msg != "" {
+					fail(q.w, http.StatusBadRequest, TypeInvalidValue, msg)
+					return
 				}
-				ops = append(ops, GroupOp{Op: OpAdd, Path: PathMembers, Members: memberIDs(in.Members)})
-				continue
+				ops = append(ops, st...)
 			}
-			ops = append(ops, in.ops()...)
-		case path == "members":
-			var ms []member
-			if len(o.Value) > 0 && json.Unmarshal(o.Value, &ms) != nil {
-				bad("members")
-				return
-			}
-			step := GroupOp{Op: verb, Path: PathMembers, Members: memberIDs(ms)}
-			if verb == OpRemove && len(ms) == 0 {
-				step.Op = OpReplace // remove without a value removes every member (RFC 7644 §3.5.2.2)
-			}
-			ops = append(ops, step)
-		case verb == OpRemove:
-			v, ok := memberPath(o.Path)
-			if !ok {
-				bad("unsupported path " + o.Path)
-				return
-			}
-			ops = append(ops, GroupOp{Op: OpRemove, Path: PathMembers, Members: []string{v}})
-		case path == "externalid": // the id never changes
-		default:
-			bad("unsupported path " + o.Path)
+			continue
+		}
+		st, msg := groupStep(attrName(o.Path, SchemaGroup), verb, o.Value)
+		if msg != "" {
+			fail(q.w, http.StatusBadRequest, TypeInvalidPath, msg)
 			return
 		}
+		ops = append(ops, st...)
 	}
-	q.updateGroup(id, ops, http.StatusOK)
+	q.updateGroup(id, ops)
+}
+
+// sortedKeys orders a whole-resource value's attributes: displayName
+// and externalId before members, so a single object reads as one
+// replace in a stable order.
+func sortedKeys(m map[string]json.RawMessage) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.SortFunc(ks, func(a, b string) int {
+		am, bm := attrName(a, SchemaGroup) == "members", attrName(b, SchemaGroup) == "members"
+		if am != bm {
+			if am {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a, b)
+	})
+	return ks
+}
+
+// groupStep is the update step of one PATCH path (lowered); msg is
+// the error of a malformed one. Unmodelled attributes give no step.
+func groupStep(path string, verb OpKind, v json.RawMessage) (ops []GroupOp, msg string) {
+	if isNull(v) && verb != OpRemove && path != "members" {
+		verb = OpRemove
+	}
+	switch {
+	case path == "displayname":
+		var name string
+		if verb == OpRemove || json.Unmarshal(v, &name) != nil || name == "" {
+			return nil, "displayName is required"
+		}
+		return []GroupOp{{Op: OpReplace, Path: PathDisplayName, Value: name}}, ""
+	case path == "externalid":
+		var s string
+		if verb != OpRemove && json.Unmarshal(v, &s) != nil {
+			return nil, "externalId"
+		}
+		return []GroupOp{{Op: OpReplace, Path: PathExternalID, Value: s}}, ""
+	case path == "members":
+		var ms []member
+		if !isNull(v) && json.Unmarshal(v, &ms) != nil {
+			return nil, "members"
+		}
+		step := GroupOp{Op: verb, Path: PathMembers, Members: memberIDs(ms)}
+		if verb == OpRemove && len(ms) == 0 {
+			step.Op = OpReplace // remove without a value removes every member (RFC 7644 §3.5.2.2)
+		}
+		return []GroupOp{step}, ""
+	case strings.HasPrefix(path, "members["):
+		if verb != OpRemove {
+			return nil, "unsupported path " + path
+		}
+		sel, ok := strings.CutSuffix(path[len("members["):], "]")
+		if !ok {
+			return nil, "unsupported path " + path
+		}
+		f, err := parseFilter(sel, "")
+		if err != nil || f.attr != "value" || f.member != "" {
+			return nil, "unsupported path " + path
+		}
+		return []GroupOp{{Op: OpRemove, Path: PathMembers, Members: []string{f.val}}}, ""
+	}
+	return nil, ""
 }
 
 func (q *req) listGroups() {
+	f, err := parseFilter(q.r.URL.Query().Get("filter"), SchemaGroup)
 	gq := GroupQuery{NoMembers: q.noMembers()}
-	attr, val, ok := filter(q.r.URL.Query().Get("filter"))
 	switch {
-	case !ok:
-	case attr == "":
-	case attr == "displayname":
-		gq.DisplayName = val
-	case attr == "id":
-		gq.ID = val
-	case attr == "externalid":
-		gq.ExternalID = val
+	case err != nil:
+	case f.attr == "":
+	case f.attr == "displayname":
+		gq.DisplayName = f.val
+	case f.attr == "id":
+		gq.ID = f.val
+	case f.attr == "externalid":
+		gq.ExternalID = f.val
 	default:
-		ok = false
+		err = errBadFilter
 	}
-	if !ok {
+	if f.member != "" && gq.ID == "" && gq.ExternalID == "" {
+		err = errBadFilter
+	}
+	if err != nil {
 		fail(q.w, http.StatusBadRequest, TypeInvalidFilter, "unsupported filter")
 		return
+	}
+	if f.member != "" {
+		gq.NoMembers = false // the membership test needs them
 	}
 	q.list(func(after string, limit int) ([]any, int, string, error) {
 		gq.After, gq.Limit = after, limit
 		p, err := q.s.Directory.FindGroups(q.ctx, gq)
 		items := make([]any, 0, len(p.Groups))
 		for _, g := range p.Groups {
-			items = append(items, q.groupOf(g))
+			if f.member == "" || slices.Contains(g.Members, f.member) {
+				items = append(items, q.groupOf(g))
+			}
+		}
+		if f.member != "" {
+			// one group by id: the total is what matched
+			return items, len(items), "", err
 		}
 		return items, p.Total, p.Next, err
 	})
@@ -671,26 +751,50 @@ func (q *req) listGroups() {
 
 // --- lists ---
 
-// filter reads the one supported filter form, <attr> eq "<value>"
-// (attr lowered); an empty filter is ok with an empty attr.
-func filter(s string) (attr, val string, ok bool) {
+var errBadFilter = errors.New("unsupported filter")
+
+// filterTerm is a parsed filter: attr eq val, optionally "and
+// members[value eq member]" (the membership test of a group by id).
+type filterTerm struct {
+	attr, val, member string
+}
+
+// parseFilter reads the supported filter forms (RFC 7644 §3.4.2.2):
+// <attr> eq "<value>", optionally followed by
+// and members[value eq "<id>"]; attr is lowered, without the core
+// schema URN prefix of res. An empty filter has an empty attr.
+func parseFilter(s, res string) (filterTerm, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return "", "", true
+		return filterTerm{}, nil
 	}
-	a, v, found := strings.Cut(s, " ")
-	if !found {
-		return "", "", false
+	var f filterTerm
+	if i := strings.Index(strings.ToLower(s), " and "); i >= 0 {
+		m, ok := strings.CutSuffix(strings.TrimSpace(s[i+len(" and "):]), "]")
+		if !ok || len(m) < len("members[") || !strings.EqualFold(m[:len("members[")], "members[") {
+			return f, errBadFilter
+		}
+		inner, err := parseFilter(m[len("members["):], "")
+		if err != nil || inner.attr != "value" || inner.member != "" {
+			return f, errBadFilter
+		}
+		f.member, s = inner.val, s[:i]
 	}
-	opr, v, found := strings.Cut(strings.TrimLeft(v, " "), " ")
-	if !found || !strings.EqualFold(opr, "eq") || strings.ContainsAny(a, "[]()") {
-		return "", "", false
+	a, rest, ok := strings.Cut(s, " ")
+	if !ok {
+		return f, errBadFilter
 	}
-	uq, err := strconv.Unquote(strings.TrimSpace(v))
-	if err != nil || !strings.HasPrefix(strings.TrimSpace(v), `"`) {
-		return "", "", false
+	opr, v, ok := strings.Cut(strings.TrimLeft(rest, " "), " ")
+	v = strings.TrimSpace(v)
+	if !ok || !strings.EqualFold(opr, "eq") || strings.ContainsAny(a, "[]()") || !strings.HasPrefix(v, `"`) {
+		return f, errBadFilter
 	}
-	return strings.ToLower(a), uq, true
+	uq, err := strconv.Unquote(v)
+	if err != nil {
+		return f, errBadFilter
+	}
+	f.attr, f.val = attrName(a, res), uq
+	return f, nil
 }
 
 // paging reads startIndex (1-based; less than 1 is 1) and count
@@ -708,24 +812,21 @@ func paging(r *http.Request) (start, count int) {
 
 type listResp struct {
 	Schemas   []string `json:"schemas"`
+	Resources []any    `json:"Resources"`
 	Total     int      `json:"totalResults"`
 	Start     int      `json:"startIndex"`
 	PerPage   int      `json:"itemsPerPage"`
-	Resources []any    `json:"Resources"`
-}
-
-func fixedList(items []any) listResp {
-	return listResp{Schemas: []string{SchemaList}, Total: len(items), Start: 1, PerPage: len(items), Resources: items}
 }
 
 // list pages through the cursor-paged find from the start (SCIM pages
-// by offset) and writes the startIndex/count window.
+// by offset) and writes the startIndex/count window. A deep startIndex
+// costs a walk over the skipped items.
 func (q *req) list(find func(after string, limit int) ([]any, int, string, error)) {
 	start, count := paging(q.r)
 	res := listResp{Schemas: []string{SchemaList}, Start: start, Resources: []any{}}
 	skip, after := start-1, ""
 	for {
-		items, total, next, err := find(after, maxCount)
+		items, total, next, err := find(after, min(maxCount, max(1, skip+count-len(res.Resources))))
 		if err != nil {
 			q.fail(err)
 			return
@@ -740,7 +841,7 @@ func (q *req) list(find func(after string, limit int) ([]any, int, string, error
 				res.Resources = append(res.Resources, it)
 			}
 		}
-		if next == "" || len(res.Resources) >= count {
+		if len(items) == 0 || next == "" || next == after || len(res.Resources) >= count {
 			break
 		}
 		after = next
@@ -776,7 +877,27 @@ var serviceProviderConfig = map[string]any{
 	"meta": map[string]string{"resourceType": "ServiceProviderConfig"},
 }
 
-var resourceTypes = []any{
+// discovery writes the list of items, or the one whose id is id
+// (RFC 7644 §4).
+func discovery(w http.ResponseWriter, items []map[string]any, id string) {
+	if id == "" {
+		all := make([]any, 0, len(items))
+		for _, it := range items {
+			all = append(all, it)
+		}
+		writeJSON(w, http.StatusOK, listResp{Schemas: []string{SchemaList}, Total: len(all), Start: 1, PerPage: len(all), Resources: all})
+		return
+	}
+	for _, it := range items {
+		if it["id"] == id {
+			writeJSON(w, http.StatusOK, it)
+			return
+		}
+	}
+	fail(w, http.StatusNotFound, "", "unknown resource")
+}
+
+var resourceTypes = []map[string]any{
 	map[string]any{"schemas": []string{schemaRT}, "id": "User", "name": "User", "endpoint": "/Users", "schema": SchemaUser,
 		"meta": map[string]string{"resourceType": "ResourceType"}},
 	map[string]any{"schemas": []string{schemaRT}, "id": "Group", "name": "Group", "endpoint": "/Groups", "schema": SchemaGroup,
@@ -788,15 +909,16 @@ func attr(name, typ string, required bool) map[string]any {
 		"returned": "default", "uniqueness": "none", "caseExact": false}
 }
 
-func multi(name string) map[string]any {
-	return map[string]any{"name": name, "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite", "returned": "default"}
+func multi(name string, sub ...map[string]any) map[string]any {
+	return map[string]any{"name": name, "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite",
+		"returned": "default", "subAttributes": sub}
 }
 
-var schemas = []any{
+var schemas = []map[string]any{
 	map[string]any{"schemas": []string{schemaSchema}, "id": SchemaUser, "name": "User",
-		"attributes": []any{attr("userName", "string", true), attr("externalId", "string", false), attr("active", "boolean", false), multi("emails")},
+		"attributes": []any{attr("userName", "string", true), attr("externalId", "string", false), attr("active", "boolean", false), multi("emails", attr("value", "string", false), attr("type", "string", false), attr("primary", "boolean", false))},
 		"meta":       map[string]string{"resourceType": "Schema"}},
 	map[string]any{"schemas": []string{schemaSchema}, "id": SchemaGroup, "name": "Group",
-		"attributes": []any{attr("displayName", "string", true), attr("externalId", "string", false), multi("members")},
+		"attributes": []any{attr("displayName", "string", true), attr("externalId", "string", false), multi("members", attr("value", "string", false), attr("display", "string", false))},
 		"meta":       map[string]string{"resourceType": "Schema"}},
 }

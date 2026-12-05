@@ -1,7 +1,6 @@
 package scim
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 
 // memDir is an in-memory Directory paging by id with a small page size.
 type memDir struct {
+	seq     int
 	updates [][]GroupOp
 	users   map[string]User
 	groups  map[string]Group
@@ -57,11 +57,27 @@ func (d *memDir) FindUsers(_ context.Context, q UserQuery) (UserPage, error) {
 	return UserPage{Users: us, Total: total, Next: next}, nil
 }
 
-func (d *memDir) PutUser(_ context.Context, id string, a UserAttrs) (User, error) {
+func (d *memDir) CreateUser(_ context.Context, a UserAttrs) (User, error) {
+	for _, u := range d.users {
+		if u.UserName == a.UserName || a.ExternalID != "" && u.ExternalID == a.ExternalID {
+			return User{}, &Error{Status: http.StatusConflict, Type: TypeUniqueness, Detail: "in use"}
+		}
+	}
+	d.seq++
+	u := User{ID: "id" + strconv.Itoa(d.seq), UserAttrs: a}
+	d.users[u.ID] = u
+	return u, nil
+}
+
+func (d *memDir) ReplaceUser(_ context.Context, id string, a UserAttrs) (User, error) {
+	u, ok := d.users[id]
+	if !ok {
+		return User{}, &Error{Status: http.StatusNotFound}
+	}
 	if a.UserName == "taken" {
 		return User{}, &Error{Status: http.StatusConflict, Type: TypeUniqueness, Detail: "in use"}
 	}
-	u := User{ID: id, ExternalID: id, UserAttrs: a}
+	u.UserAttrs = a
 	d.users[id] = u
 	return u, nil
 }
@@ -82,14 +98,25 @@ func (d *memDir) FindGroups(_ context.Context, q GroupQuery) (GroupPage, error) 
 	return GroupPage{Groups: gs, Total: total, Next: next}, nil
 }
 
+func (d *memDir) CreateGroup(_ context.Context, a GroupAttrs) (Group, error) {
+	d.seq++
+	g := Group{ID: "g" + strconv.Itoa(d.seq), GroupAttrs: a}
+	d.groups[g.ID] = g
+	return g, nil
+}
+
 func (d *memDir) UpdateGroup(_ context.Context, id string, ops []GroupOp) (Group, error) {
+	g, ok := d.groups[id]
+	if !ok {
+		return Group{}, &Error{Status: http.StatusNotFound}
+	}
 	d.updates = append(d.updates, ops)
-	g := d.groups[id]
-	g.ID, g.ExternalID = id, id
 	for _, o := range ops {
 		switch {
 		case o.Path == PathDisplayName:
-			g.DisplayName = o.DisplayName
+			g.DisplayName = o.Value
+		case o.Path == PathExternalID:
+			g.ExternalID = o.Value
 		case o.Op == OpReplace:
 			g.Members = slices.Clone(o.Members)
 		case o.Op == OpAdd:
@@ -109,7 +136,7 @@ func (d *memDir) DeleteGroup(_ context.Context, id string) error {
 
 func newServer() (*memDir, http.Handler) {
 	d := &memDir{users: map[string]User{}, groups: map[string]Group{}}
-	s := &Server{Directory: d, Base: "https://idp.example/scim/v2", Rand: bytes.NewReader(bytes.Repeat([]byte{7}, 64))}
+	s := &Server{Directory: d, Base: "https://idp.example/scim/v2"}
 	return d, http.StripPrefix("/scim/v2", s)
 }
 

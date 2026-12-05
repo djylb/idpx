@@ -28,11 +28,9 @@ const code = "good-code"
 // hmacSecret signs ID tokens in the HS256 mode of SetAlg.
 var hmacSecret = []byte("0123456789abcdef0123456789abcdef")
 
-var signingKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
-	return rsa.GenerateKey(rand.Reader, 2048)
-})
-
-// Provider is the provider double. Its methods are safe for concurrent use.
+// Provider is the provider double. Each one signs with its own freshly
+// generated RSA key, so a token from one provider fails verification
+// against another. Its methods are safe for concurrent use.
 type Provider struct {
 	srv  *httptest.Server
 	key  *rsa.PrivateKey
@@ -78,7 +76,7 @@ func NewTLS() (*Provider, error) {
 }
 
 func newProvider() (*Provider, error) {
-	key, err := signingKey()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, err
 	}
