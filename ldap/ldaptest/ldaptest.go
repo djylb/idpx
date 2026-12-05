@@ -14,19 +14,22 @@ package ldaptest
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
+	goldap "github.com/go-ldap/ldap/v3"
 )
 
 // pagingOID is the RFC 2696 paged results control.
 const pagingOID = "1.2.840.113556.1.4.319"
 
 // pagingOf reads the size and cookie of a paged results control.
-func pagingOf(c *ber.Packet) (size int, cookie string, ok bool) {
+func pagingOf(c *ber.Packet) (int, string, bool) {
 	if len(c.Children) < 2 || str(c.Children[0]) != pagingOID {
 		return 0, "", false
 	}
@@ -173,7 +176,7 @@ func (s *Server) DialTLS(ctx context.Context, cfg *tls.Config) (net.Conn, error)
 
 func (s *Server) dial(ctx context.Context, cfg *tls.Config) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("dial LDAP fixture: %w", err)
 	}
 	client, server := net.Pipe()
 	s.wg.Go(func() {
@@ -196,30 +199,18 @@ func (s *Server) conn(c net.Conn) {
 		id := p.Children[0].Value
 		req := p.Children[1]
 		switch uint64(req.Tag) {
-		case 0: // bind
+		case goldap.ApplicationBindRequest:
 			_, _ = c.Write(s.bind(id, req).Bytes())
-		case 2: // unbind
+		case goldap.ApplicationUnbindRequest:
 			return
-		case 3: // search
-			var ctrls *ber.Packet
-			if len(p.Children) > 2 && p.Children[2].ClassType == ber.ClassContext && p.Children[2].Tag == 0 {
-				ctrls = p.Children[2]
-			}
-			for _, r := range s.search(id, req, ctrls) {
-				_, _ = c.Write(r.Bytes())
-			}
-		case 23: // extended request
-			s.mu.Lock()
-			cfg := s.tls
-			s.mu.Unlock()
-			if cfg == nil || len(req.Children) != 1 || str(req.Children[0]) != "1.3.6.1.4.1.1466.20037" {
-				_, _ = c.Write(result(id, 24, 2, "unsupported").Bytes())
-				continue
-			}
-			if _, err := c.Write(result(id, 24, 0, "").Bytes()); err != nil {
+		case goldap.ApplicationSearchRequest:
+			s.writeSearch(c, p, id, req)
+		case goldap.ApplicationExtendedRequest:
+			upgraded, ok := s.startTLS(c, id, req)
+			if !ok {
 				return
 			}
-			c = tls.Server(c, cfg)
+			c = upgraded
 		default:
 			return
 		}
@@ -243,8 +234,8 @@ func result(id any, tag ber.Tag, code int64, diag string) *ber.Packet {
 }
 
 func (s *Server) bind(id any, req *ber.Packet) *ber.Packet {
-	if len(req.Children) < 3 {
-		return result(id, 1, 2, "")
+	if len(req.Children) < bindFieldCount {
+		return result(id, goldap.ApplicationBindResponse, goldap.LDAPResultProtocolError, "")
 	}
 	dn := str(req.Children[1])
 	pw := req.Children[2].Data.String()
@@ -253,10 +244,10 @@ func (s *Server) bind(id any, req *ber.Packet) *ber.Packet {
 	s.binds[strings.ToLower(dn)]++
 	for _, e := range s.entries {
 		if strings.EqualFold(e.DN, dn) && e.Password != "" && e.Password == pw {
-			return result(id, 1, 0, "")
+			return result(id, goldap.ApplicationBindResponse, goldap.LDAPResultSuccess, "")
 		}
 	}
-	return result(id, 1, 49, "invalid credentials")
+	return result(id, goldap.ApplicationBindResponse, goldap.LDAPResultInvalidCredentials, "invalid credentials")
 }
 
 func str(p *ber.Packet) string {
@@ -267,94 +258,28 @@ func str(p *ber.Packet) string {
 }
 
 func (s *Server) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
-	if len(req.Children) < 8 {
-		return []*ber.Packet{result(id, 5, 2, "")}
+	if len(req.Children) < searchFieldCount {
+		return []*ber.Packet{result(id, goldap.ApplicationSearchResultDone, goldap.LDAPResultProtocolError, "")}
 	}
-	paged, pageSize, cookie := false, 0, ""
-	if ctrls != nil {
-		for _, c := range ctrls.Children {
-			if n, ck, ok := pagingOf(c); ok {
-				paged, pageSize, cookie = true, n, ck
-			}
-		}
-	}
-	s.mu.Lock()
-	failing := s.fail
-	if paged {
-		s.pages++
-	}
-	failing = failing || paged && s.pages == s.failPage
-	s.mu.Unlock()
-	if failing {
-		return []*ber.Packet{result(id, 5, 51, "busy")}
+	paged, pageSize, cookie := searchPaging(ctrls)
+	if s.searchFails(paged) {
+		return []*ber.Packet{result(id, goldap.ApplicationSearchResultDone, goldap.LDAPResultBusy, "busy")}
 	}
 	base := strings.ToLower(str(req.Children[0]))
 	scope, _ := req.Children[1].Value.(int64)
 	filter := req.Children[6]
-	var out []*ber.Packet
-	s.mu.Lock()
-	entries := append([]Entry(nil), s.entries...)
-	memberLimit, reference := s.memberLimit, s.reference
-	s.mu.Unlock()
-	found := false
-	for _, e := range entries {
-		dn := strings.ToLower(e.DN)
-		in := dn == base && scope != 1
-		if rest, below := strings.CutSuffix(dn, ","+base); below {
-			switch scope {
-			case 1: // one level: direct children only
-				in = in || !strings.Contains(rest, ",")
-			case 2: // subtree
-				in = true
-			}
-		}
-		if in {
-			found = true
-		}
-		if !in || !match(e, filter) {
-			continue
-		}
-		p := envelope(id)
-		r := ber.Encode(ber.ClassApplication, ber.TypeConstructed, 4, nil, "entry")
-		r.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, e.DN, "dn"))
-		attrs := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "attrs")
-		for k, vs := range e.Attrs {
-			if memberLimit > 0 && strings.EqualFold(k, "member") {
-				appendMemberRange(attrs, req.Children[7], k, vs, memberLimit)
-			} else {
-				appendAttr(attrs, k, vs)
-			}
-		}
-		r.AppendChild(attrs)
-		p.AppendChild(r)
-		out = append(out, p)
+	out, found, reference := s.matchingEntries(id, req, base, scope, filter)
+	code := int64(goldap.LDAPResultSuccess)
+	if !found && scope == goldap.ScopeBaseObject {
+		code = goldap.LDAPResultNoSuchObject
 	}
-	code := int64(0)
-	if !found && scope == 0 {
-		code = 32 // noSuchObject
-	}
-	done := result(id, 5, code, "")
+	done := result(id, goldap.ApplicationSearchResultDone, code, "")
 	if paged {
-		off, _ := strconv.Atoi(cookie)
-		size := pageSize
-		if size <= 0 {
-			size = len(out)
-		}
-		all := len(out)
-		off = min(off, all)
-		end := min(off+size, all)
-		out = out[off:end]
-		next := ""
-		if end < all {
-			next = strconv.Itoa(end)
-		}
-		cs := ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "controls")
-		cs.AppendChild(pagingControl(next))
-		done.AppendChild(cs)
+		out = applyPaging(done, out, pageSize, cookie)
 	}
 	if reference != "" {
 		p := envelope(id)
-		r := ber.Encode(ber.ClassApplication, ber.TypeConstructed, 19, nil, "SearchResultReference")
+		r := ber.Encode(ber.ClassApplication, ber.TypeConstructed, goldap.ApplicationSearchResultReference, nil, "SearchResultReference")
 		r.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString,
 			reference, "uri"))
 		p.AppendChild(r)
@@ -435,51 +360,180 @@ func has(e Entry, attr, val string) bool {
 // match evaluates an RFC 4511 filter.
 func match(e Entry, f *ber.Packet) bool {
 	switch uint64(f.Tag) {
-	case 0:
-		for _, c := range f.Children {
-			if !match(e, c) {
-				return false
-			}
-		}
-		return true
-	case 1:
-		for _, c := range f.Children {
-			if match(e, c) {
-				return true
-			}
-		}
-		return false
-	case 2:
+	case goldap.FilterAnd:
+		return !slices.ContainsFunc(f.Children, func(c *ber.Packet) bool { return !match(e, c) })
+	case goldap.FilterOr:
+		return slices.ContainsFunc(f.Children, func(c *ber.Packet) bool { return match(e, c) })
+	case goldap.FilterNot:
 		return len(f.Children) == 1 && !match(e, f.Children[0])
-	case 3:
-		if len(f.Children) != 2 {
-			return false
-		}
-		return has(e, str(f.Children[0]), f.Children[1].Data.String())
-	case 5, 6: // greaterOrEqual, lessOrEqual: compared as strings
-		if len(f.Children) != 2 {
-			return false
-		}
-		want := f.Children[1].Data.String()
-		for _, v := range values(e, str(f.Children[0])) {
-			if f.Tag == 5 && v >= want || f.Tag == 6 && v <= want {
-				return true
-			}
-		}
-		return false
-	case 7:
+	case goldap.FilterEqualityMatch:
+		return matchEquality(e, f)
+	case goldap.FilterGreaterOrEqual, goldap.FilterLessOrEqual: // greaterOrEqual, lessOrEqual: compared as strings
+		return matchOrdered(e, f)
+
+	case goldap.FilterPresent:
 		return strings.EqualFold(f.Data.String(), "objectClass") || len(values(e, f.Data.String())) > 0
-	case 9: // extensible: rule ignored, compared as equality (memberOf chain)
-		var attr, val string
-		for _, c := range f.Children {
-			switch uint64(c.Tag) {
-			case 2:
-				attr = c.Data.String()
-			case 3:
-				val = c.Data.String()
-			}
-		}
-		return has(e, attr, val)
+	case goldap.FilterExtensibleMatch: // extensible: rule ignored, compared as equality (memberOf chain)
+		return matchExtensible(e, f)
 	}
 	return false
+}
+
+const (
+	bindFieldCount        = 3
+	searchFieldCount      = 8
+	assertionFieldCount   = 2
+	matchingRuleAttribute = 2
+	matchingRuleValue     = 3
+)
+
+func (s *Server) writeSearch(c net.Conn, packet *ber.Packet, id any, req *ber.Packet) {
+	var ctrls *ber.Packet
+	if len(packet.Children) > 2 && packet.Children[2].ClassType == ber.ClassContext && packet.Children[2].Tag == 0 {
+		ctrls = packet.Children[2]
+	}
+	for _, r := range s.search(id, req, ctrls) {
+		_, _ = c.Write(r.Bytes())
+	}
+}
+
+func (s *Server) startTLS(c net.Conn, id any, req *ber.Packet) (net.Conn, bool) {
+	s.mu.Lock()
+	cfg := s.tls
+	s.mu.Unlock()
+	if cfg == nil || len(req.Children) != 1 || str(req.Children[0]) != "1.3.6.1.4.1.1466.20037" {
+		_, _ = c.Write(result(id, goldap.ApplicationExtendedResponse, goldap.LDAPResultProtocolError, "unsupported").Bytes())
+		return c, true
+	}
+	if _, err := c.Write(result(id, goldap.ApplicationExtendedResponse, goldap.LDAPResultSuccess, "").Bytes()); err != nil {
+		return c, false
+	}
+	return tls.Server(c, cfg), true
+}
+
+func searchPaging(ctrls *ber.Packet) (bool, int, string) {
+	paged, pageSize, cookie := false, 0, ""
+	if ctrls != nil {
+		for _, c := range ctrls.Children {
+			if n, ck, ok := pagingOf(c); ok {
+				paged, pageSize, cookie = true, n, ck
+			}
+		}
+	}
+	return paged, pageSize, cookie
+}
+
+func inScope(rawDN, base string, scope int64) bool {
+	dn := strings.ToLower(rawDN)
+	in := dn == base && scope != goldap.ScopeSingleLevel
+	if rest, below := strings.CutSuffix(dn, ","+base); below {
+		switch scope {
+		case goldap.ScopeSingleLevel:
+			in = in || !strings.Contains(rest, ",")
+		case goldap.ScopeWholeSubtree:
+			in = true
+		}
+	}
+	return in
+}
+
+func searchEntry(id any, e Entry, requested *ber.Packet, memberLimit int) *ber.Packet {
+	p := envelope(id)
+	r := ber.Encode(ber.ClassApplication, ber.TypeConstructed, goldap.ApplicationSearchResultEntry, nil, "entry")
+	r.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, e.DN, "dn"))
+	attrs := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "attrs")
+	for k, vs := range e.Attrs {
+		if memberLimit > 0 && strings.EqualFold(k, "member") {
+			appendMemberRange(attrs, requested, k, vs, memberLimit)
+		} else {
+			appendAttr(attrs, k, vs)
+		}
+	}
+	r.AppendChild(attrs)
+	p.AppendChild(r)
+	return p
+}
+
+func applyPaging(done *ber.Packet, out []*ber.Packet, pageSize int, cookie string) []*ber.Packet {
+	off, _ := strconv.Atoi(cookie)
+	size := pageSize
+	if size <= 0 {
+		size = len(out)
+	}
+	all := len(out)
+	off = min(off, all)
+	end := min(off+size, all)
+	out = out[off:end]
+	next := ""
+	if end < all {
+		next = strconv.Itoa(end)
+	}
+	cs := ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "controls")
+	cs.AppendChild(pagingControl(next))
+	done.AppendChild(cs)
+	return out
+}
+
+func matchOrdered(e Entry, f *ber.Packet) bool {
+	if len(f.Children) != assertionFieldCount {
+		return false
+	}
+	want := f.Children[1].Data.String()
+	for _, v := range values(e, str(f.Children[0])) {
+		if f.Tag == goldap.FilterGreaterOrEqual && v >= want || f.Tag == goldap.FilterLessOrEqual && v <= want {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) searchFails(paged bool) bool {
+	s.mu.Lock()
+	failing := s.fail
+	if paged {
+		s.pages++
+	}
+	failing = failing || paged && s.pages == s.failPage
+	s.mu.Unlock()
+	return failing
+}
+
+func (s *Server) matchingEntries(id any, req *ber.Packet, base string, scope int64, filter *ber.Packet) ([]*ber.Packet, bool, string) {
+	var out []*ber.Packet
+	s.mu.Lock()
+	entries := append([]Entry(nil), s.entries...)
+	memberLimit, reference := s.memberLimit, s.reference
+	s.mu.Unlock()
+	found := false
+	for _, e := range entries {
+		in := inScope(e.DN, base, scope)
+		if in {
+			found = true
+		}
+		if !in || !match(e, filter) {
+			continue
+		}
+		out = append(out, searchEntry(id, e, req.Children[7], memberLimit))
+	}
+	return out, found, reference
+}
+
+func matchExtensible(e Entry, f *ber.Packet) bool {
+	var attr, val string
+	for _, c := range f.Children {
+		switch uint64(c.Tag) {
+		case matchingRuleAttribute:
+			attr = c.Data.String()
+		case matchingRuleValue:
+			val = c.Data.String()
+		}
+	}
+	return has(e, attr, val)
+}
+
+func matchEquality(e Entry, f *ber.Packet) bool {
+	if len(f.Children) != assertionFieldCount {
+		return false
+	}
+	return has(e, str(f.Children[0]), f.Children[1].Data.String())
 }

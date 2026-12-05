@@ -13,8 +13,9 @@ import (
 )
 
 func TestServeOverTCP(t *testing.T) {
+	t.Parallel()
 	srv := ldaptest.New(
-		ldaptest.Entry{DN: "cn=svc,dc=x", Password: "svcpw"},
+		ldaptest.Entry{DN: serviceDN, Password: "svcpw"},
 		ldaptest.Entry{DN: "uid=alice,ou=people,dc=x", Password: "pw", Attrs: map[string][]string{
 			"objectClass": {"inetOrgPerson"}, "uid": {"alice"}, "entryUUID": {"7d1c"},
 		}},
@@ -28,7 +29,7 @@ func TestServeOverTCP(t *testing.T) {
 	go srv.Serve(l)
 
 	dir, err := ldap.New(ldap.Config{URL: "ldap://" + l.Addr().String(), Plaintext: true, Schema: ldap.SchemaOpenLDAP,
-		BindDN: "cn=svc,dc=x", UserBase: "ou=people,dc=x"}, "svcpw", ldap.Options{
+		BindDN: serviceDN, UserBase: "ou=people,dc=x"}, "svcpw", ldap.Options{
 		ValidateEndpoint: func(_ context.Context, _ ldap.Endpoint) error { return nil },
 	})
 	if err != nil {
@@ -46,19 +47,25 @@ func TestServeOverTCP(t *testing.T) {
 	if err != nil || !ok || e.Subject != "7d1c" {
 		t.Fatalf("FindLogin = %+v, %v, %v", e, ok, err)
 	}
-	if err := conn.BindUser(t.Context(), e.DN, "nope"); !errors.Is(err, ldap.ErrCredentials) {
+	assertFailedBind(t, srv, conn, e.DN)
+}
+
+func assertFailedBind(t *testing.T, srv *ldaptest.Server, conn *ldap.Conn, dn string) {
+	t.Helper()
+	if err := conn.BindUser(t.Context(), dn, "nope"); !errors.Is(err, ldap.ErrCredentials) {
 		t.Fatalf("wrong password: %v", err)
 	}
-	if srv.Binds(e.DN) != 1 || srv.Binds("cn=svc,dc=x") != 1 {
-		t.Fatalf("binds: user %d, service %d", srv.Binds(e.DN), srv.Binds("cn=svc,dc=x"))
+	if srv.Binds(dn) != 1 || srv.Binds(serviceDN) != 1 {
+		t.Fatalf("binds: user %d, service %d", srv.Binds(dn), srv.Binds(serviceDN))
 	}
 }
 
 func TestFailSearch(t *testing.T) {
-	srv := ldaptest.New(ldaptest.Entry{DN: "cn=svc,dc=x", Password: "svcpw"})
+	t.Parallel()
+	srv := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "svcpw"})
 	srv.FailSearch(true)
 	dir, err := ldap.New(ldap.Config{URL: "ldap://directory.example", Plaintext: true, Schema: ldap.SchemaOpenLDAP,
-		BindDN: "cn=svc,dc=x", UserBase: "ou=people,dc=x"}, "svcpw", ldap.Options{
+		BindDN: serviceDN, UserBase: "ou=people,dc=x"}, "svcpw", ldap.Options{
 		DialContext:      srv.Dial,
 		ValidateEndpoint: func(_ context.Context, _ ldap.Endpoint) error { return nil },
 	})
@@ -82,3 +89,7 @@ func TestFailSearch(t *testing.T) {
 		t.Fatalf("after recovery: %v, %v", ok, err)
 	}
 }
+
+const (
+	serviceDN = "cn=svc,dc=x"
+)

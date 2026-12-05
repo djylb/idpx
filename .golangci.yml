@@ -1,23 +1,53 @@
 version: "2"
 
 linters:
-  default: standard
-  enable:
-    - bodyclose
-    - errorlint
-    - exhaustive
-    - gocritic
-    - gosec
-    - noctx
-    - nolintlint
-    - revive
-    - unconvert
+  default: all
+  disable:
+    # Formatting and naming style that gofmt and the code's idiom already
+    # settle: blank-line placement, short names in short scopes, the
+    # if err := f(); err != nil form, embedded-field spacing, line length.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    # Zero values are ready to use; literals name only the fields they set.
+    - exhaustruct
+    - exhaustruct_v5
+    # Functions are ordered by topic, next to the code they serve.
+    - funcorder
+    # Deprecated, replaced by gomodguard_v2.
+    - gomodguard
+    # Import rules belong to each module's go.mod, not to a lint allowlist.
+    - depguard
   settings:
+    exhaustive:
+      default-signifies-exhaustive: true
     govet:
       enable-all: true
     nolintlint:
       require-explanation: true
       require-specific: true
+    tagliatelle:
+      case:
+        rules:
+          # OAuth 2.0 and OpenID Connect fix their JSON member names in snake_case.
+          json: snake
+        overrides:
+          # SCIM 2.0 (RFC 7643) fixes its attribute names in camelCase.
+          - pkg: scim
+            rules:
+              json: camel
+    ireturn:
+      allow:
+        - anon
+        - error
+        - empty
+        - stdlib
+        # devicegrant.Wait returns the caller's own grant type parameter.
+        - generic
   exclusions:
     rules:
       # Preserve field order when only GC pointer bytes can be reduced.

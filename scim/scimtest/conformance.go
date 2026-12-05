@@ -45,6 +45,7 @@ type tc struct {
 }
 
 func client(t *testing.T, d scim.Directory) *tc {
+	t.Helper()
 	return &tc{t: t, h: &scim.Server{Directory: d}}
 }
 
@@ -90,8 +91,8 @@ func str(m map[string]any, k string) string {
 
 // ids are the ids of a list response's resources.
 func ids(res response) []string {
-	var out []string
 	rs, _ := res.Body["Resources"].([]any)
+	out := make([]string, 0, len(rs))
 	for _, r := range rs {
 		m, _ := r.(map[string]any)
 		out = append(out, str(m, "id"))
@@ -105,8 +106,8 @@ func total(res response) int {
 }
 
 func members(res response) []string {
-	var out []string
 	ms, _ := res.Body["members"].([]any)
+	out := make([]string, 0, len(ms))
 	for _, m := range ms {
 		mm, _ := m.(map[string]any)
 		out = append(out, str(mm, "value"))
@@ -126,40 +127,35 @@ func (c *tc) createUser(name string) string {
 }
 
 func testUsers(t *testing.T, c *tc) {
+	t.Helper()
 	id := c.createUser("ann")
 	if res := c.do("POST", "Users", `{"userName":"ANN"}`); res.Code != http.StatusConflict || str(res.Body, "scimType") != scim.TypeUniqueness {
 		t.Fatalf("duplicate userName: %d %v", res.Code, res.Body)
 	}
-	if res := c.must(200, "GET", "Users/"+id, ""); str(res.Body, "userName") != "ann" || res.Body["active"] != true {
+	if res := c.must(http.StatusOK, "GET", "Users/"+id, ""); str(res.Body, "userName") != "ann" || res.Body["active"] != true {
 		t.Fatalf("get: %v", res.Body)
 	}
-	for _, f := range []string{`userName eq "Ann"`, `externalId eq "ext-ann"`, `id eq "` + id + `"`} {
-		if res := c.must(200, "GET", "Users?filter="+urlq(f), ""); total(res) != 1 || !slices.Equal(ids(res), []string{id}) {
-			t.Fatalf("filter %s: %v", f, res.Body)
-		}
-	}
-	if res := c.must(200, "GET", "Users?filter="+urlq(`userName eq "bob"`), ""); total(res) != 0 {
-		t.Fatalf("no match: %v", res.Body)
-	}
-	c.must(200, "PUT", "Users/"+id, `{"userName":"ann2","active":false,"emails":[{"value":"a@example.com"}]}`)
-	if res := c.must(200, "GET", "Users/"+id, ""); str(res.Body, "userName") != "ann2" || res.Body["active"] != false {
+	testUserFilters(t, c, id)
+	c.must(http.StatusOK, "PUT", "Users/"+id, `{"userName":"ann2","active":false,"emails":[{"value":"a@example.com"}]}`)
+	if res := c.must(http.StatusOK, "GET", "Users/"+id, ""); str(res.Body, "userName") != "ann2" || res.Body["active"] != false {
 		t.Fatalf("after put: %v", res.Body)
 	}
-	c.must(200, "PATCH", "Users/"+id, `{"Operations":[{"op":"replace","path":"active","value":true}]}`)
-	c.must(204, "DELETE", "Users/"+id, "")
-	c.must(404, "GET", "Users/"+id, "")
-	c.must(404, "PUT", "Users/"+id, `{"userName":"x"}`)
-	c.must(404, "DELETE", "Users/"+id, "")
+	c.must(http.StatusOK, "PATCH", "Users/"+id, `{"Operations":[{"op":"replace","path":"active","value":true}]}`)
+	c.must(http.StatusNoContent, "DELETE", "Users/"+id, "")
+	c.must(http.StatusNotFound, "GET", "Users/"+id, "")
+	c.must(http.StatusNotFound, "PUT", "Users/"+id, `{"userName":"x"}`)
+	c.must(http.StatusNotFound, "DELETE", "Users/"+id, "")
 }
 
 func testPaging(t *testing.T, c *tc) {
-	var all []string
-	for i := range 7 {
+	t.Helper()
+	all := make([]string, 0, pagingUserCount)
+	for i := range pagingUserCount {
 		all = append(all, c.createUser("user"+strconv.Itoa(i)))
 	}
-	res := c.must(200, "GET", "Users?count=1000", "")
+	res := c.must(http.StatusOK, "GET", "Users?count=1000", "")
 	got := ids(res)
-	if total(res) != 7 || len(got) != 7 {
+	if total(res) != pagingUserCount || len(got) != pagingUserCount {
 		t.Fatalf("all: %v", res.Body)
 	}
 	for i, id := range all {
@@ -167,19 +163,8 @@ func testPaging(t *testing.T, c *tc) {
 			t.Fatalf("user %d missing from %v", i, got)
 		}
 	}
-	// windows join up to the whole list, in the same order
-	var walk []string
-	for start := 1; start <= 7; start += 3 {
-		w := c.must(200, "GET", "Users?startIndex="+strconv.Itoa(start)+"&count=3", "")
-		if total(w) != 7 {
-			t.Fatalf("window %d total: %v", start, w.Body)
-		}
-		walk = append(walk, ids(w)...)
-	}
-	if !slices.Equal(walk, got) {
-		t.Fatalf("windows %v, list %v", walk, got)
-	}
-	if w := c.must(200, "GET", "Users?count=0", ""); total(w) != 7 || len(ids(w)) != 0 {
+	testPageWindows(t, c, got)
+	if w := c.must(http.StatusOK, "GET", "Users?count=0", ""); total(w) != pagingUserCount || len(ids(w)) != 0 {
 		t.Fatalf("count=0: %v", w.Body)
 	}
 }
@@ -187,11 +172,12 @@ func testPaging(t *testing.T, c *tc) {
 // testCursor walks FindUsers by Next cursors two at a time: the pages
 // are disjoint and cover every user.
 func testCursor(t *testing.T, d scim.Directory) {
+	t.Helper()
 	seen := map[string]bool{}
 	after := ""
 	for range 100 {
-		p, err := d.FindUsers(t.Context(), scim.UserQuery{After: after, Limit: 2})
-		if err != nil || len(p.Users) > 2 || p.Total != 7 {
+		p, err := d.FindUsers(t.Context(), scim.UserQuery{After: after, Limit: cursorPageSize})
+		if err != nil || len(p.Users) > cursorPageSize || p.Total != pagingUserCount {
 			t.Fatalf("page after %q: %+v %v", after, p, err)
 		}
 		for _, u := range p.Users {
@@ -205,73 +191,109 @@ func testCursor(t *testing.T, d scim.Directory) {
 		}
 		after = p.Next
 	}
-	if len(seen) != 7 {
+	if len(seen) != pagingUserCount {
 		t.Fatalf("cursor walk saw %d of 7 users", len(seen))
 	}
 }
 
 func testGroups(t *testing.T, c *tc) {
+	t.Helper()
 	u1, u2 := c.createUser("m1"), c.createUser("m2")
-	res := c.must(201, "POST", "Groups", `{"displayName":"Staff","externalId":"gx","members":[{"value":"`+u1+`"}]}`)
+	res := c.must(http.StatusCreated, "POST", "Groups", `{"displayName":"Staff","externalId":"gx","members":[{"value":"`+u1+`"}]}`)
 	id := str(res.Body, "id")
 	if id == "" || !slices.Equal(members(res), []string{u1}) {
 		t.Fatalf("create: %v", res.Body)
 	}
 	for _, f := range []string{`displayName eq "staff"`, `externalId eq "gx"`, `id eq "` + id + `"`} {
-		if l := c.must(200, "GET", "Groups?filter="+urlq(f), ""); !slices.Equal(ids(l), []string{id}) {
+		if l := c.must(http.StatusOK, "GET", "Groups?filter="+urlq(f), ""); !slices.Equal(ids(l), []string{id}) {
 			t.Fatalf("filter %s: %v", f, l.Body)
 		}
 	}
-	if g := c.must(200, "GET", "Groups/"+id+"?excludedAttributes=members", ""); g.Body["members"] != nil {
+	if g := c.must(http.StatusOK, "GET", "Groups/"+id+"?excludedAttributes=members", ""); g.Body["members"] != nil {
 		t.Fatalf("excluded members: %v", g.Body)
 	}
-	c.must(200, "PATCH", "Groups/"+id, `{"Operations":[{"op":"add","path":"members","value":[{"value":"`+u2+`"}]},{"op":"replace","path":"displayName","value":"Crew"}]}`)
-	g := c.must(200, "GET", "Groups/"+id, "")
+	c.must(http.StatusOK, "PATCH", "Groups/"+id, `{"Operations":[{"op":"add","path":"members","value":[{"value":"`+u2+`"}]},{"op":"replace","path":"displayName","value":"Crew"}]}`)
+	g := c.must(http.StatusOK, "GET", "Groups/"+id, "")
 	want := []string{u1, u2}
 	slices.Sort(want)
 	if !slices.Equal(members(g), want) || str(g.Body, "displayName") != "Crew" {
 		t.Fatalf("after add: %v", g.Body)
 	}
-	c.must(200, "PUT", "Groups/"+id, `{"displayName":"Crew","externalId":"gx"}`)
-	if g = c.must(200, "GET", "Groups/"+id, ""); len(members(g)) != 0 {
+	c.must(http.StatusOK, "PUT", "Groups/"+id, `{"displayName":"Crew","externalId":"gx"}`)
+	if g = c.must(http.StatusOK, "GET", "Groups/"+id, ""); len(members(g)) != 0 {
 		t.Fatalf("put cleared members: %v", g.Body)
 	}
-	c.must(404, "PATCH", "Groups/missing", `{"Operations":[{"op":"add","path":"members","value":[{"value":"`+u1+`"}]}]}`)
-	c.must(204, "DELETE", "Groups/"+id, "")
-	c.must(404, "GET", "Groups/"+id, "")
+	c.must(http.StatusNotFound, "PATCH", "Groups/missing", `{"Operations":[{"op":"add","path":"members","value":[{"value":"`+u1+`"}]}]}`)
+	c.must(http.StatusNoContent, "DELETE", "Groups/"+id, "")
+	c.must(http.StatusNotFound, "GET", "Groups/"+id, "")
 }
 
 // testGroupOrder: the steps of one PATCH apply in their order.
 func testGroupOrder(t *testing.T, c *tc) {
+	t.Helper()
 	u1, u2 := c.createUser("o1"), c.createUser("o2")
-	id := str(c.must(201, "POST", "Groups", `{"displayName":"order"}`).Body, "id")
+	id := str(c.must(http.StatusCreated, "POST", "Groups", `{"displayName":"order"}`).Body, "id")
 	add := func(u string) string { return `{"op":"add","path":"members","value":[{"value":"` + u + `"}]}` }
 	rm := func(u string) string { return `{"op":"remove","path":"members[value eq \"` + u + `\"]"}` }
-	c.must(200, "PATCH", "Groups/"+id, `{"Operations":[`+add(u1)+`,`+rm(u1)+`,`+rm(u2)+`,`+add(u2)+`]}`)
-	if g := c.must(200, "GET", "Groups/"+id, ""); !slices.Equal(members(g), []string{u2}) {
+	c.must(http.StatusOK, "PATCH", "Groups/"+id, `{"Operations":[`+add(u1)+`,`+rm(u1)+`,`+rm(u2)+`,`+add(u2)+`]}`)
+	if g := c.must(http.StatusOK, "GET", "Groups/"+id, ""); !slices.Equal(members(g), []string{u2}) {
 		t.Fatalf("ordered steps: %v", g.Body)
 	}
 }
 
 func testVersions(t *testing.T, c *tc) {
-	res := c.must(201, "POST", "Users", `{"userName":"ver"}`)
+	t.Helper()
+	res := c.must(http.StatusCreated, "POST", "Users", `{"userName":"ver"}`)
 	id, tag := str(res.Body, "id"), res.Header.Get("ETag")
 	if tag == "" {
 		t.Fatal("no ETag on create")
 	}
-	c.must(304, "GET", "Users/"+id, "", "If-None-Match", tag)
-	res = c.must(200, "PUT", "Users/"+id, `{"userName":"ver2"}`, "If-Match", tag)
+	c.must(http.StatusNotModified, "GET", "Users/"+id, "", "If-None-Match", tag)
+	res = c.must(http.StatusOK, "PUT", "Users/"+id, `{"userName":"ver2"}`, "If-Match", tag)
 	if res.Header.Get("ETag") == tag {
 		t.Fatal("version unchanged by a write")
 	}
-	c.must(412, "PUT", "Users/"+id, `{"userName":"ver3"}`, "If-Match", tag)
-	c.must(412, "DELETE", "Users/"+id, "", "If-Match", tag)
-	gres := c.must(201, "POST", "Groups", `{"displayName":"vg"}`)
+	c.must(http.StatusPreconditionFailed, "PUT", "Users/"+id, `{"userName":"ver3"}`, "If-Match", tag)
+	c.must(http.StatusPreconditionFailed, "DELETE", "Users/"+id, "", "If-Match", tag)
+	gres := c.must(http.StatusCreated, "POST", "Groups", `{"displayName":"vg"}`)
 	gid, gtag := str(gres.Body, "id"), gres.Header.Get("ETag")
-	c.must(200, "PATCH", "Groups/"+gid, `{"Operations":[{"op":"replace","path":"displayName","value":"vg2"}]}`, "If-Match", gtag)
-	c.must(412, "PATCH", "Groups/"+gid, `{"Operations":[{"op":"replace","path":"displayName","value":"vg3"}]}`, "If-Match", gtag)
-	c.must(204, "DELETE", "Users/"+id, "", "If-Match", "*")
+	c.must(http.StatusOK, "PATCH", "Groups/"+gid, `{"Operations":[{"op":"replace","path":"displayName","value":"vg2"}]}`, "If-Match", gtag)
+	c.must(http.StatusPreconditionFailed, "PATCH", "Groups/"+gid, `{"Operations":[{"op":"replace","path":"displayName","value":"vg3"}]}`, "If-Match", gtag)
+	c.must(http.StatusNoContent, "DELETE", "Users/"+id, "", "If-Match", "*")
 }
 
 // urlq escapes a query value.
 func urlq(s string) string { return url.QueryEscape(s) }
+
+func testUserFilters(t *testing.T, c *tc, id string) {
+	t.Helper()
+	for _, f := range []string{`userName eq "Ann"`, `externalId eq "ext-ann"`, `id eq "` + id + `"`} {
+		if res := c.must(http.StatusOK, "GET", "Users?filter="+urlq(f), ""); total(res) != 1 || !slices.Equal(ids(res), []string{id}) {
+			t.Fatalf("filter %s: %v", f, res.Body)
+		}
+	}
+	if res := c.must(http.StatusOK, "GET", "Users?filter="+urlq(`userName eq "bob"`), ""); total(res) != 0 {
+		t.Fatalf("no match: %v", res.Body)
+	}
+}
+
+func testPageWindows(t *testing.T, c *tc, got []string) {
+	t.Helper()
+	// windows join up to the whole list, in the same order
+	var walk []string
+	for start := 1; start <= pagingUserCount; start += 3 {
+		w := c.must(http.StatusOK, "GET", "Users?startIndex="+strconv.Itoa(start)+"&count=3", "")
+		if total(w) != pagingUserCount {
+			t.Fatalf("window %d total: %v", start, w.Body)
+		}
+		walk = append(walk, ids(w)...)
+	}
+	if !slices.Equal(walk, got) {
+		t.Fatalf("windows %v, list %v", walk, got)
+	}
+}
+
+const (
+	pagingUserCount = 7
+	cursorPageSize  = 2
+)

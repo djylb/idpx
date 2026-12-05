@@ -90,10 +90,8 @@ func (k *keySet) fetch(ctx context.Context, force bool) (keySnapshot, error) {
 	}
 	now := k.options.Now()
 	current := k.current
-	fresh := len(current.keys) != 0 && now.Before(current.expires)
 	staleUntil := current.expires.Add(k.options.StaleGrace)
-	if fresh && (!force || now.Before(k.lastAttempt.Add(k.options.RefreshGap))) ||
-		(len(current.keys) != 0 && now.Before(k.retryAt) && now.Before(staleUntil)) {
+	if k.usable(now, staleUntil, force) {
 		return current, nil
 	}
 
@@ -154,4 +152,12 @@ func cacheTTL(cc string, low, high time.Duration) time.Duration {
 		}
 	}
 	return low
+}
+
+func (k *keySet) usable(now, staleUntil time.Time, force bool) bool {
+	if len(k.current.keys) == 0 {
+		return false
+	}
+	return (now.Before(k.current.expires) && (!force || now.Before(k.lastAttempt.Add(k.options.RefreshGap)))) ||
+		(now.Before(k.retryAt) && now.Before(staleUntil))
 }

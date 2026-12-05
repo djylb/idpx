@@ -3,6 +3,7 @@ package devicegrant
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -30,16 +31,10 @@ type WaitOptions struct {
 // deadline to bound the lifetime of a device session, including poll.
 func Wait[G any](ctx context.Context, poll func(context.Context) (Status, G, error), o WaitOptions) (G, error) {
 	var zero G
-	interval := o.Interval
-	if interval <= 0 {
-		interval = DefaultInterval
-	}
+	interval := waitInterval(o.Interval)
 	clock := timeshim.Or(o.Clock)
 	for {
-		if err := timeshim.Sleep(ctx, clock, interval); err != nil {
-			return zero, err
-		}
-		if err := ctx.Err(); err != nil {
+		if err := pauseBeforePoll(ctx, clock, interval); err != nil {
 			return zero, err
 		}
 		status, g, err := poll(ctx)
@@ -59,5 +54,33 @@ func Wait[G any](ctx context.Context, poll func(context.Context) (Status, G, err
 		default:
 			return zero, ErrStatus
 		}
+	}
+}
+
+func waitInterval(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return DefaultInterval
+	}
+	return interval
+}
+
+func pauseBeforePoll(ctx context.Context, clock timeshim.Clock, interval time.Duration) error {
+	if err := timeshim.Sleep(ctx, clock, interval); err != nil {
+		return pollContextError(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return pollContextError(err)
+	}
+	return nil
+}
+
+func pollContextError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return fmt.Errorf("devicegrant: wait before poll: %w", err)
 	}
 }

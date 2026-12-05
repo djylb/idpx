@@ -2,6 +2,7 @@ package scim_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -26,10 +27,14 @@ func (d *racing) ReplaceUserIf(ctx context.Context, id, version string, a scim.U
 		other := p.Users[0].UserAttrs
 		other.Email = "raced@example.com"
 		if _, err := d.ReplaceUser(ctx, id, other); err != nil {
-			return scim.User{}, err
+			return scim.User{}, fmt.Errorf("simulate replacement: %w", err)
 		}
 	}
-	return d.Directory.ReplaceUserIf(ctx, id, version, a)
+	u, err := d.Directory.ReplaceUserIf(ctx, id, version, a)
+	if err != nil {
+		return u, fmt.Errorf("replace fixture user: %w", err)
+	}
+	return u, nil
 }
 
 func send(t *testing.T, h http.Handler, method, path, body string, header ...string) *httptest.ResponseRecorder {
@@ -47,8 +52,9 @@ func send(t *testing.T, h http.Handler, method, path, body string, header ...str
 // a version written concurrently instead of losing that write; with
 // If-Match it fails.
 func TestPatchUserRetry(t *testing.T) {
+	t.Parallel()
 	d := &racing{Directory: new(scimtest.Directory)}
-	u, _ := d.CreateUser(t.Context(), scim.UserAttrs{UserName: "ann", Active: true})
+	u, _ := d.CreateUser(t.Context(), scim.UserAttrs{UserName: annUserName, Active: true})
 	h := &scim.Server{Directory: d}
 	if w := send(t, h, "PATCH", "Users/"+u.ID, `{"Operations":[{"op":"replace","path":"active","value":false}]}`); w.Code != 200 {
 		t.Fatalf("patch %d %s", w.Code, w.Body)
@@ -70,6 +76,7 @@ func TestPatchUserRetry(t *testing.T) {
 // TestRemoveMembersByFilter resolves a members filter other than value
 // equality against the stored members.
 func TestRemoveMembersByFilter(t *testing.T) {
+	t.Parallel()
 	d := new(scimtest.Directory)
 	g, _ := d.CreateGroup(t.Context(), scim.GroupAttrs{DisplayName: "g", Members: []string{"a1", "a2", "b1"}})
 	h := &scim.Server{Directory: d}

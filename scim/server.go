@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -49,49 +50,60 @@ type Server struct {
 }
 
 type req struct {
-	ctx context.Context
-	w   http.ResponseWriter
-	r   *http.Request
-	s   *Server
-	cd  Conditional // nil: the Directory has no versions
+	w  http.ResponseWriter
+	r  *http.Request
+	s  *Server
+	cd Conditional // nil: the Directory has no versions
 }
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.EscapedPath(), "/"), "/")
-	for i, p := range parts {
-		u, err := url.PathUnescape(p)
-		if err != nil {
-			fail(w, http.StatusNotFound, "", "unknown resource")
-			return
-		}
-		parts[i] = u
-	}
-	if len(parts) > 2 || parts[0] == "" {
+	res, id, ok := splitResourcePath(r.URL.EscapedPath())
+	if !ok {
 		fail(w, http.StatusNotFound, "", "unknown resource")
 		return
 	}
-	res, id := parts[0], ""
-	if len(parts) == 2 {
-		id = parts[1]
-	}
-	q := &req{s: s, w: w, r: r, ctx: r.Context()}
+	q := &req{s: s, w: w, r: r}
 	q.cd, _ = s.Directory.(Conditional)
 	get := r.Method == http.MethodGet
-	switch {
-	case res == "ServiceProviderConfig" && get && id == "":
-		writeJSON(w, http.StatusOK, serviceProviderConfig(q.cd != nil))
-	case res == "ResourceTypes" && get:
-		discovery(w, resourceTypes, id)
-	case res == "Schemas" && get:
-		discovery(w, schemas, id)
-	case res == "Users":
-		q.users(id)
-	case res == "Groups":
-		q.groups(id)
-	default:
-		fail(w, http.StatusNotFound, "", "unknown resource")
+	switch res {
+	case "ServiceProviderConfig":
+		if get && id == "" {
+			writeJSON(w, http.StatusOK, serviceProviderConfig(q.cd != nil))
+			return
+		}
+	case "ResourceTypes", "Schemas":
+		if get {
+			discovery(w, discoveryResources(res), id)
+			return
+		}
+	case "Users":
+		q.users(r.Context(), id)
+		return
+	case "Groups":
+		q.groups(r.Context(), id)
+		return
 	}
+	fail(w, http.StatusNotFound, "", "unknown resource")
+}
+
+func splitResourcePath(escaped string) (string, string, bool) {
+	parts := strings.Split(strings.Trim(escaped, "/"), "/")
+	for i, p := range parts {
+		u, err := url.PathUnescape(p)
+		if err != nil {
+			return "", "", false
+		}
+		parts[i] = u
+	}
+	if len(parts) > resourcePathSegments || parts[0] == "" {
+		return "", "", false
+	}
+	res, id := parts[0], ""
+	if len(parts) == resourcePathSegments {
+		id = parts[1]
+	}
+	return res, id, true
 }
 
 // fail writes the response of a Directory error.
@@ -231,7 +243,7 @@ func (q *req) notModified(version string) bool {
 // path is a parsed PATCH path (RFC 7644 §3.5.2): attr[filter].sub,
 // attr and sub lowered, without the schema URN.
 type path struct {
-	f         node
+	f         filter
 	attr, sub string
 }
 
@@ -251,16 +263,25 @@ func parsePath(s, schema string) (path, error) {
 		return path{}, errBadFilter
 	}
 	f, err := parseFilter(rest[:i], "")
-	if err != nil || f == nil {
+	if err != nil || f.empty() {
 		return path{}, errBadFilter
 	}
-	after := rest[i+1:]
-	if after != "" {
-		if sub, ok = strings.CutPrefix(after, "."); !ok || sub == "" || strings.ContainsAny(sub, ".[]") {
-			return path{}, errBadFilter
-		}
+	sub, ok = patchPathSuffix(rest[i+1:])
+	if !ok {
+		return path{}, errBadFilter
 	}
 	return path{attr: attr, f: f, sub: strings.ToLower(sub)}, nil
+}
+
+func patchPathSuffix(after string) (string, bool) {
+	var sub string
+	var ok bool
+	if after != "" {
+		if sub, ok = strings.CutPrefix(after, "."); !ok || sub == "" || strings.ContainsAny(sub, ".[]") {
+			return "", false
+		}
+	}
+	return sub, true
 }
 
 // --- Users ---
@@ -303,7 +324,10 @@ type flex bool
 func (f *flex) UnmarshalJSON(b []byte) error {
 	v, err := strconv.ParseBool(strings.ToLower(strings.Trim(string(b), `"`)))
 	*f = flex(v)
-	return err
+	if err != nil {
+		return fmt.Errorf("decode boolean: %w", err)
+	}
+	return nil
 }
 
 func (in userIn) attrs() UserAttrs {
@@ -336,7 +360,7 @@ func metaOf(res string, created, modified time.Time, loc, version string) meta {
 
 func (q *req) userOf(u User) userRes {
 	r := userRes{Schemas: []string{SchemaUser}, ID: u.ID, ExternalID: u.ExternalID, UserName: u.UserName, Active: u.Active,
-		Meta: metaOf("User", u.Created, u.LastModified, q.location("Users", u.ID), u.Version)}
+		Meta: metaOf(resourceUser, u.Created, u.LastModified, q.location("Users", u.ID), u.Version)}
 	if u.Email != "" {
 		r.Emails = []email{{Value: u.Email, Type: "work", Primary: true}}
 	}
@@ -345,7 +369,7 @@ func (q *req) userOf(u User) userRes {
 
 // emailElem is the one stored email as a filter value.
 func emailElem(addr string) elem {
-	return elem{"value": addr, "type": "work", "primary": true}
+	return elem{keyValue: addr, keyType: "work", "primary": true}
 }
 
 func metaElem(res string, created, modified time.Time, version string) elem {
@@ -358,9 +382,9 @@ func userView(u *User) view {
 		switch attr {
 		case "id":
 			return []any{exact(u.ID)}
-		case "externalid":
+		case attrExternalID:
 			return []any{exact(u.ExternalID)}
-		case "username":
+		case attrUserName:
 			return []any{u.UserName}
 		case "active":
 			return []any{u.Active}
@@ -369,17 +393,17 @@ func userView(u *User) view {
 				return nil
 			}
 			return []any{emailElem(u.Email)}
-		case "meta":
-			return []any{metaElem("User", u.Created, u.LastModified, u.Version)}
+		case attrMeta:
+			return []any{metaElem(resourceUser, u.Created, u.LastModified, u.Version)}
 		}
 		return nil
 	}
 }
 
-func (q *req) findUser(id string) (*User, error) {
-	p, err := q.s.Directory.FindUsers(q.ctx, UserQuery{ID: id, Limit: 1})
+func (q *req) findUser(ctx context.Context, id string) (*User, error) {
+	p, err := q.s.Directory.FindUsers(ctx, UserQuery{ID: id, Limit: 1})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("lookup resource: %w", err)
 	}
 	if len(p.Users) == 0 {
 		return nil, notFound()
@@ -387,69 +411,89 @@ func (q *req) findUser(id string) (*User, error) {
 	return &p.Users[0], nil
 }
 
-func (q *req) users(id string) {
-	m := q.r.Method
-	switch {
-	case id == "" && m == http.MethodGet:
-		q.listUsers()
-	case id == "" && m == http.MethodPost:
-		var in userIn
-		if !q.body(&in) {
-			return
-		}
-		if in.UserName == "" {
-			required(q.w, "userName")
-			return
-		}
-		u, err := q.s.Directory.CreateUser(q.ctx, in.attrs())
-		if err != nil {
-			q.fail(err)
-			return
-		}
-		q.created(q.location("Users", u.ID), u.Version, q.userOf(u))
-	case id == "":
-		methodNotAllowed(q.w)
-	case m == http.MethodGet:
-		u, err := q.findUser(id)
-		if err != nil {
-			q.fail(err)
-			return
-		}
-		if !q.notModified(u.Version) {
-			q.resource(http.StatusOK, u.Version, q.userOf(*u))
-		}
-	case m == http.MethodPut:
-		var in userIn
-		if !q.body(&in) {
-			return
-		}
-		if in.UserName == "" {
-			required(q.w, "userName")
-			return
-		}
-		q.putUser(id, in.attrs())
-	case m == http.MethodPatch:
-		q.patchUser(id)
-	case m == http.MethodDelete:
-		q.deleteUser(id)
+func (q *req) users(ctx context.Context, id string) {
+	if id == "" {
+		q.userCollection(ctx)
+		return
+	}
+	switch q.r.Method {
+	case http.MethodGet:
+		q.getUser(ctx, id)
+	case http.MethodPut:
+		q.replaceUser(ctx, id)
+	case http.MethodPatch:
+		q.patchUser(ctx, id)
+	case http.MethodDelete:
+		q.deleteUser(ctx, id)
 	default:
 		methodNotAllowed(q.w)
 	}
 }
 
-func (q *req) putUser(id string, a UserAttrs) {
+func (q *req) userCollection(ctx context.Context) {
+	switch q.r.Method {
+	case http.MethodGet:
+		q.listUsers(ctx)
+	case http.MethodPost:
+		q.createUser(ctx)
+	default:
+		methodNotAllowed(q.w)
+	}
+}
+
+func (q *req) createUser(ctx context.Context) {
+	var in userIn
+	if !q.body(&in) {
+		return
+	}
+	if in.UserName == "" {
+		required(q.w, "userName")
+		return
+	}
+	u, err := q.s.Directory.CreateUser(ctx, in.attrs())
+	if err != nil {
+		q.fail(err)
+		return
+	}
+	q.created(q.location("Users", u.ID), u.Version, q.userOf(u))
+}
+
+func (q *req) getUser(ctx context.Context, id string) {
+	u, err := q.findUser(ctx, id)
+	if err != nil {
+		q.fail(err)
+		return
+	}
+	if !q.notModified(u.Version) {
+		q.resource(http.StatusOK, u.Version, q.userOf(*u))
+	}
+}
+
+func (q *req) replaceUser(ctx context.Context, id string) {
+	var in userIn
+	if !q.body(&in) {
+		return
+	}
+	if in.UserName == "" {
+		required(q.w, "userName")
+		return
+	}
+	q.putUser(ctx, id, in.attrs())
+}
+
+func (q *req) putUser(ctx context.Context, id string, a UserAttrs) {
 	var u User
 	var err error
 	if l := q.ifMatch(); l != "" {
 		var cur *User
-		if cur, err = q.findUser(id); err == nil {
+		if cur, err = q.findUser(ctx, id); err == nil {
 			if !q.precondition(l, cur.Version) {
 				return
 			}
-			u, err = q.cd.ReplaceUserIf(q.ctx, id, cur.Version, a)
+			u, err = q.cd.ReplaceUserIf(ctx, id, cur.Version, a)
 		}
 	} else {
-		u, err = q.s.Directory.ReplaceUser(q.ctx, id, a)
+		u, err = q.s.Directory.ReplaceUser(ctx, id, a)
 	}
 	if err != nil {
 		q.fail(err)
@@ -458,18 +502,18 @@ func (q *req) putUser(id string, a UserAttrs) {
 	q.resource(http.StatusOK, u.Version, q.userOf(u))
 }
 
-func (q *req) deleteUser(id string) {
+func (q *req) deleteUser(ctx context.Context, id string) {
 	var err error
 	if l := q.ifMatch(); l != "" {
 		var cur *User
-		if cur, err = q.findUser(id); err == nil {
+		if cur, err = q.findUser(ctx, id); err == nil {
 			if !q.precondition(l, cur.Version) {
 				return
 			}
-			err = q.cd.DeleteUserIf(q.ctx, id, cur.Version)
+			err = q.cd.DeleteUserIf(ctx, id, cur.Version)
 		}
 	} else {
-		err = q.s.Directory.DeleteUser(q.ctx, id)
+		err = q.s.Directory.DeleteUser(ctx, id)
 	}
 	if err != nil {
 		q.fail(err)
@@ -485,7 +529,7 @@ type patchOp struct {
 }
 
 type patchBody struct {
-	Operations []patchOp `json:"Operations"`
+	Operations []patchOp
 }
 
 func patchVerb(op string) (OpKind, bool) {
@@ -514,7 +558,8 @@ type userStep struct {
 }
 
 // userSteps parses the PATCH operations; e is the error of a bad one.
-func userSteps(ops []patchOp) (steps []userStep, e *Error) {
+func userSteps(ops []patchOp) ([]userStep, *Error) {
+	var steps []userStep
 	for _, o := range ops {
 		verb, ok := patchVerb(o.Op)
 		if !ok {
@@ -543,54 +588,33 @@ func userSteps(ops []patchOp) (steps []userStep, e *Error) {
 // With a Conditional Directory the replace is conditional on the read
 // version and, without If-Match, is retried on a conflict while the
 // stored version keeps moving.
-func (q *req) patchUser(id string) {
-	var pb patchBody
-	if !q.body(&pb) {
-		return
-	}
-	steps, e := userSteps(pb.Operations)
-	if e != nil {
-		WriteError(q.w, e)
+func (q *req) patchUser(ctx context.Context, id string) {
+	steps, ok := q.readUserSteps()
+	if !ok {
 		return
 	}
 	l, failed := q.ifMatch(), ""
 	for {
-		u, err := q.findUser(id)
+		u, err := q.findUser(ctx, id)
 		if err != nil {
 			q.fail(err)
 			return
 		}
-		if failed != "" && u.Version == failed {
-			WriteError(q.w, PreconditionFailed()) // no newer version to apply to
+		if !q.patchVersionAllowed(l, failed, u.Version) {
 			return
 		}
-		if !q.precondition(l, u.Version) {
-			return
-		}
-		a := u.UserAttrs
-		for _, st := range steps {
-			if !userAttr(&a, st.p, st.verb, st.v) {
-				fail(q.w, http.StatusBadRequest, TypeInvalidValue, "bad value for "+st.name)
-				return
-			}
-		}
-		if a.UserName == "" {
-			required(q.w, "userName")
+		a, ok := q.applyUserSteps(u.UserAttrs, steps)
+		if !ok {
 			return
 		}
 		if a == u.UserAttrs {
 			q.resource(http.StatusOK, u.Version, q.userOf(*u)) // nothing modelled changed
 			return
 		}
-		var out User
-		if q.cd == nil {
-			out, err = q.s.Directory.ReplaceUser(q.ctx, id, a)
-		} else {
-			out, err = q.cd.ReplaceUserIf(q.ctx, id, u.Version, a)
-			if ce, ok := errors.AsType[*Error](err); ok && ce.Status == http.StatusPreconditionFailed && l == "" && q.ctx.Err() == nil {
-				failed = u.Version
-				continue // changed since read: apply again to the new version
-			}
+		out, err := q.replacePatchedUser(ctx, id, u.Version, a)
+		if q.retryUserPatch(ctx, l, err) {
+			failed = u.Version
+			continue // changed since read: apply again to the new version
 		}
 		if err != nil {
 			q.fail(err)
@@ -601,47 +625,114 @@ func (q *req) patchUser(id string) {
 	}
 }
 
+func (q *req) readUserSteps() ([]userStep, bool) {
+	var pb patchBody
+	if !q.body(&pb) {
+		return nil, false
+	}
+	steps, e := userSteps(pb.Operations)
+	if e != nil {
+		WriteError(q.w, e)
+		return nil, false
+	}
+	return steps, true
+}
+
+func (q *req) patchVersionAllowed(match, failed, current string) bool {
+	if failed != "" && current == failed {
+		WriteError(q.w, PreconditionFailed()) // No newer version to apply to.
+		return false
+	}
+	return q.precondition(match, current)
+}
+
+func (q *req) applyUserSteps(a UserAttrs, steps []userStep) (UserAttrs, bool) {
+	for _, st := range steps {
+		if !userAttr(&a, st.p, st.verb, st.v) {
+			fail(q.w, http.StatusBadRequest, TypeInvalidValue, "bad value for "+st.name)
+			return UserAttrs{}, false
+		}
+	}
+	if a.UserName == "" {
+		required(q.w, "userName")
+		return UserAttrs{}, false
+	}
+	return a, true
+}
+
+func (q *req) replacePatchedUser(ctx context.Context, id, version string, attrs UserAttrs) (User, error) {
+	if q.cd == nil {
+		u, err := q.s.Directory.ReplaceUser(ctx, id, attrs)
+		if err != nil {
+			return u, fmt.Errorf("replace user: %w", err)
+		}
+		return u, nil
+	}
+	u, err := q.cd.ReplaceUserIf(ctx, id, version, attrs)
+	if err != nil {
+		return u, fmt.Errorf("replace user by version: %w", err)
+	}
+	return u, nil
+}
+
+func (q *req) retryUserPatch(ctx context.Context, match string, err error) bool {
+	ce, ok := errors.AsType[*Error](err)
+	return q.cd != nil && ok && ce.Status == http.StatusPreconditionFailed && match == "" && ctx.Err() == nil
+}
+
 // userAttr applies one PATCH step; false: a malformed value.
 // Attributes the package does not model are ignored.
 func userAttr(a *UserAttrs, p path, op OpKind, v json.RawMessage) bool {
 	if isNull(v) {
 		op = OpRemove
 	}
-	str := func(dst *string) bool {
-		var s string
-		if op != OpRemove && json.Unmarshal(v, &s) != nil {
-			return false
-		}
-		*dst = s
-		return true
-	}
 	switch {
-	case p.attr == "emails" && (p.sub == "" || p.sub == "value"):
-		// the one stored email is the work primary; a value filter
-		// that does not select it changes nothing
-		if p.f != nil && (a.Email == "" || !p.f.match(emailElem(a.Email).view)) {
-			return true
-		}
-		if op == OpRemove {
-			a.Email = ""
-			return true
-		}
-		a.Email = primaryEmail(emailsOf(v))
-		return a.Email != ""
-	case p.sub != "" || p.f != nil:
+	case p.attr == "emails" && (p.sub == "" || p.sub == keyValue):
+		return patchEmail(a, p, op, v)
+	case p.sub != "" || !p.f.empty():
 		return true // a sub-attribute of an unmodelled attribute
-	case p.attr == "active":
+	default:
+		return patchUserScalar(a, p.attr, op, v)
+	}
+}
+
+func patchUserScalar(a *UserAttrs, attr string, op OpKind, v json.RawMessage) bool {
+	switch attr {
+	case "active":
 		var f flex
 		if op != OpRemove && json.Unmarshal(v, &f) != nil {
 			return false
 		}
 		a.Active = bool(f)
-	case p.attr == "username":
-		return str(&a.UserName)
-	case p.attr == "externalid":
-		return str(&a.ExternalID)
+	case attrUserName:
+		return patchString(&a.UserName, op, v)
+	case attrExternalID:
+		return patchString(&a.ExternalID, op, v)
 	}
 	return true
+}
+
+func patchString(dst *string, op OpKind, v json.RawMessage) bool {
+	var s string
+	if op != OpRemove && json.Unmarshal(v, &s) != nil {
+		return false
+	}
+	*dst = s
+	return true
+}
+
+func patchEmail(a *UserAttrs, p path, op OpKind, v json.RawMessage) bool {
+	// the one stored email is the work primary; a value filter
+	// that does not select it changes nothing
+	if !p.f.empty() && (a.Email == "" || !p.f.match(emailElem(a.Email).view)) {
+		return true
+	}
+	if op == OpRemove {
+		a.Email = ""
+		return true
+	}
+	a.Email = primaryEmail(emailsOf(v))
+	return a.Email != ""
 }
 
 // emailsOf reads an emails value: an array, one object or a bare
@@ -662,32 +753,35 @@ func emailsOf(v json.RawMessage) []email {
 	return nil
 }
 
-func (q *req) listUsers() {
+func (q *req) listUsers(ctx context.Context) {
 	f, err := parseFilter(q.r.URL.Query().Get("filter"), SchemaUser)
 	if err != nil {
 		fail(q.w, http.StatusBadRequest, TypeInvalidFilter, "invalid filter")
 		return
 	}
 	var uq UserQuery
-	attr, val, exactly := hint(f, "id", "externalid", "username")
+	attr, val, exactly := hint(f, "id", attrExternalID, attrUserName)
 	switch attr {
 	case "id":
 		uq.ID = val
-	case "externalid":
+	case attrExternalID:
 		uq.ExternalID = val
-	case "username":
+	case attrUserName:
 		uq.UserName = val
 	}
-	q.list(f == nil || exactly, func(after string, limit int) (page, error) {
+	q.list(f.empty() || exactly, func(after string, limit int) (page, error) {
 		uq.After, uq.Limit = after, limit
-		p, err := q.s.Directory.FindUsers(q.ctx, uq)
+		p, err := q.s.Directory.FindUsers(ctx, uq)
 		out := page{raw: len(p.Users), total: p.Total, next: p.Next}
 		for i := range p.Users {
-			if f == nil || f.match(userView(&p.Users[i])) {
+			if f.empty() || f.match(userView(&p.Users[i])) {
 				out.items = append(out.items, q.userOf(p.Users[i]))
 			}
 		}
-		return out, err
+		if err != nil {
+			return out, fmt.Errorf("list resources: %w", err)
+		}
+		return out, nil
 	})
 }
 
@@ -715,7 +809,7 @@ type groupIn struct {
 
 func (q *req) groupOf(g Group) groupRes {
 	r := groupRes{Schemas: []string{SchemaGroup}, ID: g.ID, ExternalID: g.ExternalID, DisplayName: g.DisplayName,
-		Meta: metaOf("Group", g.Created, g.LastModified, q.location("Groups", g.ID), g.Version)}
+		Meta: metaOf(resourceGroup, g.Created, g.LastModified, q.location("Groups", g.ID), g.Version)}
 	if !q.noMembers() {
 		for _, m := range g.Members {
 			r.Members = append(r.Members, member{Value: m})
@@ -724,7 +818,7 @@ func (q *req) groupOf(g Group) groupRes {
 	return r
 }
 
-func memberElem(id string) elem { return elem{"value": exact(id), "type": "User"} }
+func memberElem(id string) elem { return elem{keyValue: exact(id), keyType: resourceUser} }
 
 // groupView is g as a filter sees it.
 func groupView(g *Group) view {
@@ -732,18 +826,18 @@ func groupView(g *Group) view {
 		switch attr {
 		case "id":
 			return []any{exact(g.ID)}
-		case "externalid":
+		case attrExternalID:
 			return []any{exact(g.ExternalID)}
-		case "displayname":
+		case attrDisplayName:
 			return []any{g.DisplayName}
-		case "members":
+		case attrMembers:
 			out := make([]any, 0, len(g.Members))
 			for _, m := range g.Members {
 				out = append(out, memberElem(m))
 			}
 			return out
-		case "meta":
-			return []any{metaElem("Group", g.Created, g.LastModified, g.Version)}
+		case attrMeta:
+			return []any{metaElem(resourceGroup, g.Created, g.LastModified, g.Version)}
 		}
 		return nil
 	}
@@ -752,7 +846,7 @@ func groupView(g *Group) view {
 // noMembers reports excludedAttributes=members.
 func (q *req) noMembers() bool {
 	for a := range strings.SplitSeq(q.r.URL.Query().Get("excludedAttributes"), ",") {
-		if p, err := parsePath(strings.TrimSpace(a), SchemaGroup); err == nil && p.attr == "members" && p.sub == "" {
+		if p, err := parsePath(strings.TrimSpace(a), SchemaGroup); err == nil && p.attr == attrMembers && p.sub == "" {
 			return true
 		}
 	}
@@ -776,10 +870,10 @@ func deref(s *string) string {
 	return *s
 }
 
-func (q *req) findGroup(id string, noMembers bool) (*Group, error) {
-	p, err := q.s.Directory.FindGroups(q.ctx, GroupQuery{ID: id, NoMembers: noMembers, Limit: 1})
+func (q *req) findGroup(ctx context.Context, id string, noMembers bool) (*Group, error) {
+	p, err := q.s.Directory.FindGroups(ctx, GroupQuery{ID: id, NoMembers: noMembers, Limit: 1})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("lookup resource: %w", err)
 	}
 	if len(p.Groups) == 0 {
 		return nil, notFound()
@@ -787,73 +881,93 @@ func (q *req) findGroup(id string, noMembers bool) (*Group, error) {
 	return &p.Groups[0], nil
 }
 
-func (q *req) groups(id string) {
-	m := q.r.Method
-	switch {
-	case id == "" && m == http.MethodGet:
-		q.listGroups()
-	case id == "" && m == http.MethodPost:
-		var in groupIn
-		if !q.body(&in) {
-			return
-		}
-		if deref(in.DisplayName) == "" {
-			required(q.w, "displayName")
-			return
-		}
-		g, err := q.s.Directory.CreateGroup(q.ctx, GroupAttrs{ExternalID: deref(in.ExternalID), DisplayName: *in.DisplayName, Members: memberIDs(in.Members)})
-		if err != nil {
-			q.fail(err)
-			return
-		}
-		q.created(q.location("Groups", g.ID), g.Version, q.groupOf(g))
-	case id == "":
-		methodNotAllowed(q.w)
-	case m == http.MethodGet:
-		g, err := q.findGroup(id, q.noMembers())
-		if err != nil {
-			q.fail(err)
-			return
-		}
-		if !q.notModified(g.Version) {
-			q.resource(http.StatusOK, g.Version, q.groupOf(*g))
-		}
-	case m == http.MethodPut:
-		var in groupIn
-		if !q.body(&in) {
-			return
-		}
-		if deref(in.DisplayName) == "" {
-			required(q.w, "displayName")
-			return
-		}
-		// PUT replaces every writable attribute (RFC 7644 §3.5.1)
-		q.updateGroup(id, []GroupOp{
-			{Op: OpReplace, Path: PathDisplayName, Value: *in.DisplayName},
-			{Op: OpReplace, Path: PathExternalID, Value: deref(in.ExternalID)},
-			{Op: OpReplace, Path: PathMembers, Members: memberIDs(in.Members)},
-		}, nil)
-	case m == http.MethodPatch:
-		q.patchGroup(id)
-	case m == http.MethodDelete:
-		q.deleteGroup(id)
+func (q *req) groups(ctx context.Context, id string) {
+	if id == "" {
+		q.groupCollection(ctx)
+		return
+	}
+	switch q.r.Method {
+	case http.MethodGet:
+		q.getGroup(ctx, id)
+	case http.MethodPut:
+		q.replaceGroup(ctx, id)
+	case http.MethodPatch:
+		q.patchGroup(ctx, id)
+	case http.MethodDelete:
+		q.deleteGroup(ctx, id)
 	default:
 		methodNotAllowed(q.w)
 	}
 }
 
-func (q *req) deleteGroup(id string) {
+func (q *req) groupCollection(ctx context.Context) {
+	switch q.r.Method {
+	case http.MethodGet:
+		q.listGroups(ctx)
+	case http.MethodPost:
+		q.createGroup(ctx)
+	default:
+		methodNotAllowed(q.w)
+	}
+}
+
+func (q *req) createGroup(ctx context.Context) {
+	var in groupIn
+	if !q.body(&in) {
+		return
+	}
+	if deref(in.DisplayName) == "" {
+		required(q.w, "displayName")
+		return
+	}
+	g, err := q.s.Directory.CreateGroup(ctx, GroupAttrs{ExternalID: deref(in.ExternalID), DisplayName: *in.DisplayName, Members: memberIDs(in.Members)})
+	if err != nil {
+		q.fail(err)
+		return
+	}
+	q.created(q.location("Groups", g.ID), g.Version, q.groupOf(g))
+}
+
+func (q *req) getGroup(ctx context.Context, id string) {
+	g, err := q.findGroup(ctx, id, q.noMembers())
+	if err != nil {
+		q.fail(err)
+		return
+	}
+	if !q.notModified(g.Version) {
+		q.resource(http.StatusOK, g.Version, q.groupOf(*g))
+	}
+}
+
+func (q *req) replaceGroup(ctx context.Context, id string) {
+	var in groupIn
+	if !q.body(&in) {
+		return
+	}
+	if deref(in.DisplayName) == "" {
+		required(q.w, "displayName")
+		return
+	}
+	// PUT replaces every writable attribute (RFC 7644 §3.5.1)
+	q.updateGroup(ctx, id, []GroupOp{
+		{Op: OpReplace, Path: PathDisplayName, Value: *in.DisplayName},
+		{Op: OpReplace, Path: PathExternalID, Value: deref(in.ExternalID)},
+		{Op: OpReplace, Path: PathMembers, Members: memberIDs(in.Members)},
+	}, nil)
+}
+
+func (q *req) deleteGroup(ctx context.Context, id string) {
 	var err error
 	if l := q.ifMatch(); l != "" {
 		var cur *Group
-		if cur, err = q.findGroup(id, true); err == nil {
+		if cur, err = q.findGroup(ctx, id, true); err == nil {
 			if !q.precondition(l, cur.Version) {
 				return
 			}
-			err = q.cd.DeleteGroupIf(q.ctx, id, cur.Version)
+			err = q.cd.DeleteGroupIf(ctx, id, cur.Version)
 		}
 	} else {
-		err = q.s.Directory.DeleteGroup(q.ctx, id)
+		err = q.s.Directory.DeleteGroup(ctx, id)
 	}
 	if err != nil {
 		q.fail(err)
@@ -864,21 +978,22 @@ func (q *req) deleteGroup(id string) {
 
 // updateGroup sends ops as one update; cur is the group already read,
 // if any. With If-Match the update is conditional on the read version.
-func (q *req) updateGroup(id string, ops []GroupOp, cur *Group) {
+func (q *req) updateGroup(ctx context.Context, id string, ops []GroupOp, cur *Group) {
 	var g Group
 	var err error
-	if l := q.ifMatch(); l != "" {
-		if cur == nil {
-			cur, err = q.findGroup(id, true)
-		}
-		if err == nil {
-			if !q.precondition(l, cur.Version) {
-				return
-			}
-			g, err = q.cd.UpdateGroupIf(q.ctx, id, cur.Version, ops)
-		}
+	l := q.ifMatch()
+	if l == "" {
+		g, err = q.s.Directory.UpdateGroup(ctx, id, ops)
 	} else {
-		g, err = q.s.Directory.UpdateGroup(q.ctx, id, ops)
+		cur, err = q.groupForUpdate(ctx, id, cur)
+		if err != nil {
+			q.fail(err)
+			return
+		}
+		if !q.precondition(l, cur.Version) {
+			return
+		}
+		g, err = q.cd.UpdateGroupIf(ctx, id, cur.Version, ops)
 	}
 	if err != nil {
 		q.fail(err)
@@ -887,11 +1002,18 @@ func (q *req) updateGroup(id string, ops []GroupOp, cur *Group) {
 	q.resource(http.StatusOK, g.Version, q.groupOf(g))
 }
 
+func (q *req) groupForUpdate(ctx context.Context, id string, current *Group) (*Group, error) {
+	if current != nil {
+		return current, nil
+	}
+	return q.findGroup(ctx, id, true)
+}
+
 // patchGroup turns the PATCH operations into update steps in their
 // order and sends them as one UpdateGroup; a bad operation sends none.
 // A members remove by a filter other than value equality resolves the
 // filter against the members read before the update.
-func (q *req) patchGroup(id string) {
+func (q *req) patchGroup(ctx context.Context, id string) {
 	var pb patchBody
 	if !q.body(&pb) {
 		return
@@ -901,46 +1023,17 @@ func (q *req) patchGroup(id string) {
 		if cur != nil {
 			return cur, nil
 		}
-		g, err := q.findGroup(id, false)
+		g, err := q.findGroup(ctx, id, false)
 		cur = g
 		return g, err
 	}
-	var ops []GroupOp
-	for _, o := range pb.Operations {
-		verb, ok := patchVerb(o.Op)
-		if !ok {
-			badOp(q.w)
-			return
-		}
-		var keys []string
-		var vals map[string]json.RawMessage
-		if o.Path == "" {
-			// a whole-resource value: each attribute is a step (§3.5.2)
-			if verb == OpRemove || json.Unmarshal(o.Value, &vals) != nil {
-				fail(q.w, http.StatusBadRequest, TypeInvalidValue, "value is not an object")
-				return
-			}
-			keys = sortedKeys(vals)
-		} else {
-			keys, vals = []string{o.Path}, map[string]json.RawMessage{o.Path: o.Value}
-		}
-		for _, k := range keys {
-			p, err := parsePath(k, SchemaGroup)
-			if err != nil {
-				WriteError(q.w, badPath(k))
-				return
-			}
-			st, e := groupStep(p, verb, vals[k], read)
-			if e != nil {
-				q.fail(e)
-				return
-			}
-			ops = append(ops, st...)
-		}
+	ops, ok := q.groupSteps(pb.Operations, read)
+	if !ok {
+		return
 	}
 	if len(ops) == 0 {
 		// nothing modelled changes: answer with the group as it is
-		g, err := q.findGroup(id, q.noMembers())
+		g, err := q.findGroup(ctx, id, q.noMembers())
 		if err != nil {
 			q.fail(err)
 			return
@@ -950,7 +1043,44 @@ func (q *req) patchGroup(id string) {
 		}
 		return
 	}
-	q.updateGroup(id, ops, cur)
+	q.updateGroup(ctx, id, ops, cur)
+}
+
+func (q *req) groupSteps(request []patchOp, read func() (*Group, error)) ([]GroupOp, bool) {
+	var ops []GroupOp
+	for _, o := range request {
+		verb, ok := patchVerb(o.Op)
+		if !ok {
+			badOp(q.w)
+			return nil, false
+		}
+		var keys []string
+		var vals map[string]json.RawMessage
+		if o.Path == "" {
+			// a whole-resource value: each attribute is a step (§3.5.2)
+			if verb == OpRemove || json.Unmarshal(o.Value, &vals) != nil {
+				fail(q.w, http.StatusBadRequest, TypeInvalidValue, "value is not an object")
+				return nil, false
+			}
+			keys = sortedKeys(vals)
+		} else {
+			keys, vals = []string{o.Path}, map[string]json.RawMessage{o.Path: o.Value}
+		}
+		for _, k := range keys {
+			p, err := parsePath(k, SchemaGroup)
+			if err != nil {
+				WriteError(q.w, badPath(k))
+				return nil, false
+			}
+			st, e := groupStep(p, verb, vals[k], read)
+			if e != nil {
+				q.fail(e)
+				return nil, false
+			}
+			ops = append(ops, st...)
+		}
+	}
+	return ops, true
 }
 
 // sortedKeys orders a whole-resource value's attributes: displayName
@@ -959,7 +1089,7 @@ func (q *req) patchGroup(id string) {
 func sortedKeys(m map[string]json.RawMessage) []string {
 	isMembers := func(k string) bool {
 		p, err := parsePath(k, SchemaGroup)
-		return err == nil && p.attr == "members"
+		return err == nil && p.attr == attrMembers
 	}
 	ks := make([]string, 0, len(m))
 	for k := range m {
@@ -981,91 +1111,117 @@ func sortedKeys(m map[string]json.RawMessage) []string {
 // groupStep is the update step of one PATCH path; e is the error of a
 // malformed one. Unmodelled attributes give no step. read returns the
 // stored group, for a members filter.
-func groupStep(p path, verb OpKind, v json.RawMessage, read func() (*Group, error)) (ops []GroupOp, e error) {
-	bad := func(typ, m string) *Error { return &Error{Status: http.StatusBadRequest, Type: typ, Detail: m} }
-	if isNull(v) && p.attr != "members" {
+func groupStep(p path, verb OpKind, v json.RawMessage, read func() (*Group, error)) ([]GroupOp, error) {
+	if isNull(v) && p.attr != attrMembers {
 		verb = OpRemove
 	}
 	switch {
-	case p.attr == "members" && p.f != nil:
-		// only removing members changes anything; sub-attributes of a
-		// member are not modelled
-		if verb != OpRemove || p.sub != "" && p.sub != "value" {
-			return nil, nil
-		}
-		if a, val, ok := eqOf(p.f); ok && a == "value" {
-			return []GroupOp{{Op: OpRemove, Path: PathMembers, Members: []string{val}}}, nil
-		}
-		g, err := read()
-		if err != nil {
-			return nil, err
-		}
-		var ids []string
-		for _, m := range g.Members {
-			if p.f.match(memberElem(m).view) {
-				ids = append(ids, m)
-			}
-		}
-		if len(ids) == 0 {
-			return nil, nil
-		}
-		return []GroupOp{{Op: OpRemove, Path: PathMembers, Members: ids}}, nil
-	case p.sub != "" || p.f != nil:
+	case p.attr == attrMembers && !p.f.empty():
+		return removeFilteredMembers(p, verb, read)
+	case p.sub != "" || !p.f.empty():
 		return nil, nil
-	case p.attr == "displayname":
+	default:
+		return groupAttributeStep(p.attr, verb, v)
+	}
+}
+
+func removeFilteredMembers(p path, verb OpKind, read func() (*Group, error)) ([]GroupOp, error) {
+	// only removing members changes anything; sub-attributes of a
+	// member are not modelled
+	if verb != OpRemove || p.sub != "" && p.sub != keyValue {
+		return nil, nil
+	}
+	if a, val, ok := eqOf(p.f); ok && a == keyValue {
+		return []GroupOp{{Op: OpRemove, Path: PathMembers, Members: []string{val}}}, nil
+	}
+	g, err := read()
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, m := range g.Members {
+		if p.f.match(memberElem(m).view) {
+			ids = append(ids, m)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return []GroupOp{{Op: OpRemove, Path: PathMembers, Members: ids}}, nil
+}
+
+func groupAttributeStep(attr string, verb OpKind, v json.RawMessage) ([]GroupOp, error) {
+	switch attr {
+	case attrDisplayName:
 		var name string
 		if verb == OpRemove || json.Unmarshal(v, &name) != nil || name == "" {
-			return nil, bad(TypeInvalidValue, "displayName is required")
+			return nil, invalidGroupValue("displayName is required")
 		}
 		return []GroupOp{{Op: OpReplace, Path: PathDisplayName, Value: name}}, nil
-	case p.attr == "externalid":
+	case attrExternalID:
 		var s string
 		if verb != OpRemove && json.Unmarshal(v, &s) != nil {
-			return nil, bad(TypeInvalidValue, "externalId is not a string")
+			return nil, invalidGroupValue("externalId is not a string")
 		}
 		return []GroupOp{{Op: OpReplace, Path: PathExternalID, Value: s}}, nil
-	case p.attr == "members":
-		var ms []member
-		if !isNull(v) && json.Unmarshal(v, &ms) != nil {
-			return nil, bad(TypeInvalidValue, "members is not a list of members")
-		}
-		step := GroupOp{Op: verb, Path: PathMembers, Members: memberIDs(ms)}
-		if verb == OpRemove && len(ms) == 0 {
-			step.Op = OpReplace // remove without a value removes every member (RFC 7644 §3.5.2.2)
-		}
-		return []GroupOp{step}, nil
+	case attrMembers:
+		return groupMembersStep(verb, v)
 	}
 	return nil, nil
 }
 
-func (q *req) listGroups() {
+func invalidGroupValue(detail string) *Error {
+	return &Error{Status: http.StatusBadRequest, Type: TypeInvalidValue, Detail: detail}
+}
+
+func groupMembersStep(verb OpKind, v json.RawMessage) ([]GroupOp, error) {
+	var ms []member
+	if !isNull(v) && json.Unmarshal(v, &ms) != nil {
+		return nil, invalidGroupValue("members is not a list of members")
+	}
+	step := GroupOp{Op: verb, Path: PathMembers, Members: memberIDs(ms)}
+	if verb == OpRemove && len(ms) == 0 {
+		step.Op = OpReplace // remove without a value removes every member (RFC 7644 §3.5.2.2)
+	}
+	return []GroupOp{step}, nil
+}
+
+func (q *req) listGroups(ctx context.Context) {
 	f, err := parseFilter(q.r.URL.Query().Get("filter"), SchemaGroup)
 	if err != nil {
 		fail(q.w, http.StatusBadRequest, TypeInvalidFilter, "invalid filter")
 		return
 	}
 	// the filter may need the members the response leaves out
-	gq := GroupQuery{NoMembers: q.noMembers() && (f == nil || !uses(f, "members"))}
-	attr, val, exactly := hint(f, "id", "externalid", "displayname")
-	switch attr {
-	case "id":
-		gq.ID = val
-	case "externalid":
-		gq.ExternalID = val
-	case "displayname":
-		gq.DisplayName = val
-	}
-	q.list(f == nil || exactly, func(after string, limit int) (page, error) {
+	attr, val, exactly := hint(f, "id", attrExternalID, attrDisplayName)
+	gq := q.groupQuery(f, attr, val)
+	q.list(f.empty() || exactly, func(after string, limit int) (page, error) {
 		gq.After, gq.Limit = after, limit
-		p, err := q.s.Directory.FindGroups(q.ctx, gq)
+		p, err := q.s.Directory.FindGroups(ctx, gq)
 		out := page{raw: len(p.Groups), total: p.Total, next: p.Next}
 		for i := range p.Groups {
-			if f == nil || f.match(groupView(&p.Groups[i])) {
+			if f.empty() || f.match(groupView(&p.Groups[i])) {
 				out.items = append(out.items, q.groupOf(p.Groups[i]))
 			}
 		}
-		return out, err
+		if err != nil {
+			return out, fmt.Errorf("list resources: %w", err)
+		}
+		return out, nil
 	})
+}
+
+func (q *req) groupQuery(f filter, attr, val string) GroupQuery {
+	gq := GroupQuery{NoMembers: q.noMembers() && (f.empty() || !uses(f, attrMembers))}
+	switch attr {
+	case "id":
+		gq.ID = val
+	case attrExternalID:
+		gq.ExternalID = val
+	case attrDisplayName:
+		gq.DisplayName = val
+	}
+	return gq
 }
 
 // --- lists ---
@@ -1080,8 +1236,8 @@ type page struct {
 
 // paging reads startIndex (1-based; less than 1 is 1) and count
 // (negative is 0; -1 when absent) (RFC 7644 §3.4.2.4).
-func paging(r *http.Request) (start, count int) {
-	start, count = 1, -1
+func paging(r *http.Request) (int, int) {
+	start, count := 1, -1
 	if v, err := strconv.Atoi(r.URL.Query().Get("startIndex")); err == nil && v > 1 {
 		start = v
 	}
@@ -1096,7 +1252,7 @@ type listResp struct {
 	Total     int      `json:"totalResults"`
 	Start     int      `json:"startIndex"`
 	PerPage   int      `json:"itemsPerPage"`
-	Resources []any    `json:"Resources"`
+	Resources []any
 }
 
 // list pages through the cursor-paged find from the start (SCIM pages
@@ -1109,13 +1265,7 @@ func (q *req) list(exact bool, find func(after string, limit int) (page, error))
 	res := listResp{Schemas: []string{SchemaList}, Start: start, Resources: []any{}}
 	skip, after, matched := start-1, "", 0
 	for first := true; ; first = false {
-		limit := 0
-		switch {
-		case exact && count == 0:
-			limit = 1 // the total only
-		case exact && count > 0:
-			limit = skip + count - len(res.Resources)
-		}
+		limit := pageLimit(exact, skip, count, len(res.Resources))
 		p, err := find(after, limit)
 		if err != nil {
 			q.fail(err)
@@ -1125,14 +1275,8 @@ func (q *req) list(exact bool, find func(after string, limit int) (page, error))
 			count = p.raw // the directory's page size
 		}
 		res.Total, matched = p.total, matched+len(p.items)
-		for _, it := range p.items {
-			if skip > 0 {
-				skip--
-			} else if count < 0 || len(res.Resources) < count {
-				res.Resources = append(res.Resources, it)
-			}
-		}
-		if p.raw == 0 || p.next == "" || p.next == after || exact && count >= 0 && len(res.Resources) >= count {
+		res.Resources, skip = appendWindow(res.Resources, p.items, skip, count)
+		if p.finished(after) || reachedPageEnd(exact, count, len(res.Resources)) {
 			break
 		}
 		after = p.next
@@ -1142,6 +1286,36 @@ func (q *req) list(exact bool, find func(after string, limit int) (page, error))
 	}
 	res.PerPage = len(res.Resources)
 	writeJSON(q.w, http.StatusOK, res)
+}
+
+func pageLimit(exact bool, skip, count, returned int) int {
+	limit := 0
+	switch {
+	case exact && count == 0:
+		limit = 1 // the total only
+	case exact && count > 0:
+		limit = skip + count - returned
+	}
+	return limit
+}
+
+func appendWindow(resources, items []any, skip, count int) ([]any, int) {
+	for _, it := range items {
+		if skip > 0 {
+			skip--
+		} else if count < 0 || len(resources) < count {
+			resources = append(resources, it)
+		}
+	}
+	return resources, skip
+}
+
+func (p page) finished(after string) bool {
+	return p.raw == 0 || p.next == "" || p.next == after
+}
+
+func reachedPageEnd(exact bool, count, returned int) bool {
+	return exact && count >= 0 && returned >= count
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -1162,16 +1336,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // Conditional. Paging has no service maximum: the Directory pages.
 func serviceProviderConfig(etag bool) map[string]any {
 	return map[string]any{
-		"schemas":        []string{schemaSPC},
-		"patch":          map[string]bool{"supported": true},
-		"bulk":           map[string]any{"supported": false, "maxOperations": 0, "maxPayloadSize": 0},
-		"filter":         map[string]any{"supported": true},
-		"changePassword": map[string]bool{"supported": false},
-		"sort":           map[string]bool{"supported": false},
-		"etag":           map[string]bool{"supported": etag},
-		"authenticationSchemes": []map[string]any{{"type": "oauthbearertoken", "name": "Bearer token",
+		keySchemas:       []string{schemaSPC},
+		"patch":          map[string]bool{keySupported: true},
+		"bulk":           map[string]any{keySupported: false, "maxOperations": 0, "maxPayloadSize": 0},
+		"filter":         map[string]any{keySupported: true},
+		"changePassword": map[string]bool{keySupported: false},
+		"sort":           map[string]bool{keySupported: false},
+		"etag":           map[string]bool{keySupported: etag},
+		"authenticationSchemes": []map[string]any{{keyType: "oauthbearertoken", keyName: "Bearer token",
 			"description": "Bearer token authentication", "primary": true}},
-		"meta": map[string]string{"resourceType": "ServiceProviderConfig"},
+		attrMeta: map[string]string{keyResourceType: "ServiceProviderConfig"},
 	}
 }
 
@@ -1195,28 +1369,58 @@ func discovery(w http.ResponseWriter, items []map[string]any, id string) {
 	fail(w, http.StatusNotFound, "", "unknown resource")
 }
 
-var resourceTypes = []map[string]any{
-	map[string]any{"schemas": []string{schemaRT}, "id": "User", "name": "User", "endpoint": "/Users", "schema": SchemaUser,
-		"meta": map[string]string{"resourceType": "ResourceType"}},
-	map[string]any{"schemas": []string{schemaRT}, "id": "Group", "name": "Group", "endpoint": "/Groups", "schema": SchemaGroup,
-		"meta": map[string]string{"resourceType": "ResourceType"}},
+func discoveryResources(resource string) []map[string]any {
+	if resource == "ResourceTypes" {
+		return resourceTypes()
+	}
+	return schemas()
+}
+
+func resourceTypes() []map[string]any {
+	return []map[string]any{
+		{keySchemas: []string{schemaRT}, "id": resourceUser, keyName: resourceUser, "endpoint": "/Users", "schema": SchemaUser,
+			attrMeta: map[string]string{keyResourceType: "ResourceType"}},
+		{keySchemas: []string{schemaRT}, "id": resourceGroup, keyName: resourceGroup, "endpoint": "/Groups", "schema": SchemaGroup,
+			attrMeta: map[string]string{keyResourceType: "ResourceType"}},
+	}
 }
 
 func attr(name, typ string, required bool) map[string]any {
-	return map[string]any{"name": name, "type": typ, "multiValued": false, "required": required, "mutability": "readWrite",
+	return map[string]any{keyName: name, keyType: typ, "multiValued": false, "required": required, "mutability": "readWrite",
 		"returned": "default", "uniqueness": "none", "caseExact": false}
 }
 
 func multi(name string, sub ...map[string]any) map[string]any {
-	return map[string]any{"name": name, "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite",
+	return map[string]any{keyName: name, keyType: "complex", "multiValued": true, "required": false, "mutability": "readWrite",
 		"returned": "default", "subAttributes": sub}
 }
 
-var schemas = []map[string]any{
-	map[string]any{"schemas": []string{schemaSchema}, "id": SchemaUser, "name": "User",
-		"attributes": []any{attr("userName", "string", true), attr("externalId", "string", false), attr("active", "boolean", false), multi("emails", attr("value", "string", false), attr("type", "string", false), attr("primary", "boolean", false))},
-		"meta":       map[string]string{"resourceType": "Schema"}},
-	map[string]any{"schemas": []string{schemaSchema}, "id": SchemaGroup, "name": "Group",
-		"attributes": []any{attr("displayName", "string", true), attr("externalId", "string", false), multi("members", attr("value", "string", false), attr("display", "string", false))},
-		"meta":       map[string]string{"resourceType": "Schema"}},
+func schemas() []map[string]any {
+	return []map[string]any{
+		{keySchemas: []string{schemaSchema}, "id": SchemaUser, keyName: resourceUser,
+			"attributes": []any{attr("userName", "string", true), attr("externalId", "string", false), attr("active", "boolean", false), multi("emails", attr(keyValue, "string", false), attr(keyType, "string", false), attr("primary", "boolean", false))},
+			attrMeta:     map[string]string{keyResourceType: "Schema"}},
+		{keySchemas: []string{schemaSchema}, "id": SchemaGroup, keyName: resourceGroup,
+			"attributes": []any{attr("displayName", "string", true), attr("externalId", "string", false), multi(attrMembers, attr(keyValue, "string", false), attr("display", "string", false))},
+			attrMeta:     map[string]string{keyResourceType: "Schema"}},
+	}
 }
+
+const (
+	keyType         = "type"
+	attrExternalID  = "externalid"
+	attrUserName    = "username"
+	attrMeta        = "meta"
+	resourceUser    = "User"
+	attrDisplayName = "displayname"
+	attrMembers     = string(PathMembers)
+	keySchemas      = "schemas"
+	keySupported    = "supported"
+	keyName         = "name"
+	keyResourceType = "resourceType"
+	resourceGroup   = "Group"
+)
+
+const keyValue = "value"
+
+const resourcePathSegments = 2 // Collection and optional resource ID.

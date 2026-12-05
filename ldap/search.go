@@ -43,11 +43,11 @@ func (c *Conn) FindSubject(ctx context.Context, subject string, groups []string)
 	cfg := s.dir.cfg
 	value := goldap.EscapeFilter(subject)
 	if cfg.BinaryID {
-		raw, err := hex.DecodeString(subject)
-		if err != nil || len(raw) == 0 {
+		raw := decodeBinarySubject(subject)
+		if len(raw) == 0 {
 			return nil, false, nil
 		}
-		filter := make([]byte, 0, 3*len(raw))
+		filter := make([]byte, 0, escapedByteSize*len(raw))
 		for i := range raw {
 			filter = append(filter, '\\')
 			filter = hex.AppendEncode(filter, raw[i:i+1])
@@ -60,7 +60,7 @@ func (c *Conn) FindSubject(ctx context.Context, subject string, groups []string)
 func (c *Conn) find(ctx context.Context, attr, escapedValue string, groups []string) (*Entry, bool, error) {
 	cfg := c.session.dir.cfg
 	filter := fmt.Sprintf("(&%s(%s=%s))", paren(cfg.UserFilter), attr, escapedValue)
-	res, err := c.search(ctx, cfg.UserBase, goldap.ScopeWholeSubtree, 2, filter, userAttrs(cfg, true), nil)
+	res, err := c.search(ctx, cfg.UserBase, goldap.ScopeWholeSubtree, uniqueMatchLimit, filter, userAttrs(cfg, true), nil)
 	if err != nil {
 		if errors.Is(err, goldap.ErrSizeLimitExceeded) || goldap.IsErrorWithCode(err, goldap.LDAPResultSizeLimitExceeded) {
 			return nil, false, nil
@@ -78,31 +78,8 @@ func (c *Conn) find(ctx context.Context, attr, escapedValue string, groups []str
 	if entry.Active, err = c.matches(ctx, e.DN, cfg.ActiveFilter); err != nil {
 		return nil, false, err
 	}
-	switch cfg.Groups {
-	case GroupsMemberOf:
-		// userEntry already read memberOf.
-	case GroupsNested:
-		for _, dn := range groups {
-			key := dnKey(dn)
-			if key == "" {
-				continue
-			}
-			ok, matchErr := c.matches(ctx, e.DN, nestedFilter(dn))
-			if matchErr != nil {
-				return nil, false, matchErr
-			}
-			if ok {
-				entry.Groups = append(entry.Groups, key)
-			}
-		}
-	case GroupsSearch:
-		filter := fmt.Sprintf("(&%s(member=%s))", paren(cfg.GroupFilter), goldap.EscapeFilter(e.DN))
-		err := c.paged(ctx, cfg.GroupBase, filter, []string{"1.1"}, func(g *goldap.Entry) {
-			entry.Groups = appendGroup(entry.Groups, g.DN)
-		})
-		if err != nil {
-			return nil, false, err
-		}
+	if err := c.populateGroups(ctx, &entry, groups); err != nil {
+		return nil, false, err
 	}
 	return &entry, true, nil
 }
@@ -177,7 +154,7 @@ func (c *Conn) matches(ctx context.Context, dn, filter string) (bool, error) {
 	if filter == "" {
 		return true, nil
 	}
-	res, err := c.search(ctx, dn, goldap.ScopeBaseObject, 1, paren(filter), []string{"1.1"}, nil)
+	res, err := c.search(ctx, dn, goldap.ScopeBaseObject, 1, paren(filter), []string{noAttributes}, nil)
 	if goldap.IsErrorWithCode(err, goldap.LDAPResultNoSuchObject) {
 		return false, nil
 	}
@@ -189,4 +166,52 @@ func (c *Conn) matches(ctx context.Context, dn, filter string) (bool, error) {
 
 func nestedFilter(dn string) string {
 	return "(memberOf:1.2.840.113556.1.4.1941:=" + goldap.EscapeFilter(dn) + ")"
+}
+
+const (
+	noAttributes = "1.1"
+)
+
+func (c *Conn) populateGroups(ctx context.Context, entry *Entry, groups []string) error {
+	cfg := c.session.dir.cfg
+	switch cfg.Groups {
+	case GroupsMemberOf:
+		// userEntry already read memberOf.
+	case GroupsNested:
+		for _, dn := range groups {
+			key := dnKey(dn)
+			if key == "" {
+				continue
+			}
+			ok, matchErr := c.matches(ctx, entry.DN, nestedFilter(dn))
+			if matchErr != nil {
+				return matchErr
+			}
+			if ok {
+				entry.Groups = append(entry.Groups, key)
+			}
+		}
+	case GroupsSearch:
+		filter := fmt.Sprintf("(&%s(member=%s))", paren(cfg.GroupFilter), goldap.EscapeFilter(entry.DN))
+		err := c.paged(ctx, cfg.GroupBase, filter, []string{noAttributes}, func(g *goldap.Entry) {
+			entry.Groups = appendGroup(entry.Groups, g.DN)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const (
+	escapedByteSize  = 3 // Backslash followed by two hex digits.
+	uniqueMatchLimit = 2 // A second result is enough to rule out uniqueness.
+)
+
+func decodeBinarySubject(subject string) []byte {
+	raw, err := hex.DecodeString(subject)
+	if err != nil {
+		return nil
+	}
+	return raw
 }

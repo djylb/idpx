@@ -14,6 +14,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -26,7 +27,7 @@ import (
 const code = "good-code"
 
 // hmacSecret signs ID tokens in the HS256 mode of SetAlg.
-var hmacSecret = []byte("0123456789abcdef0123456789abcdef")
+const hmacSecret = "0123456789abcdef0123456789abcdef"
 
 // Provider is the provider double. Each one signs with its own freshly
 // generated RSA key, so a token from one provider fails verification
@@ -76,9 +77,9 @@ func NewTLS() (*Provider, error) {
 }
 
 func newProvider() (*Provider, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := rsa.GenerateKey(rand.Reader, fixtureRSAKeyBits)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("generate fixture signing key: %w", err)
 	}
 	p := &Provider{key: key, kid: "k1", alg: jose.RS256, mux: http.NewServeMux()}
 	p.mux.HandleFunc("/.well-known/openid-configuration", p.serveDiscovery)
@@ -91,7 +92,7 @@ func newProvider() (*Provider, error) {
 func (p *Provider) serveDiscovery(w http.ResponseWriter, _ *http.Request) {
 	p.discovery.Add(1)
 	u := p.url
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	encodeResponse(w, map[string]any{
 		"issuer": u, "authorization_endpoint": u + "/auth", "token_endpoint": u + "/token",
 		"jwks_uri": u + "/jwks", "userinfo_endpoint": u + "/userinfo",
 		"id_token_signing_alg_values_supported": []string{"RS256"},
@@ -107,7 +108,7 @@ func (p *Provider) serveJWKS(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+	encodeResponse(w, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
 		{Key: &p.key.PublicKey, KeyID: kid, Algorithm: "RS256", Use: "sig"},
 	}})
 }
@@ -135,15 +136,15 @@ func (p *Provider) serveToken(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"access_token": "at", "token_type": "Bearer", "id_token": tok, "expires_in": 600,
+	encodeResponse(w, map[string]any{
+		"access_token": "at", "token_type": "Bearer", "id_token": tok, "expires_in": fixtureTokenLifetimeSeconds,
 	})
 }
 
 func (p *Provider) serveUserinfo(w http.ResponseWriter, _ *http.Request) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_ = json.NewEncoder(w).Encode(p.userinfo)
+	encodeResponse(w, p.userinfo)
 }
 
 // Close stops a TLS provider; it does nothing for an in-process one.
@@ -249,20 +250,37 @@ func (p *Provider) Sign() (string, error) {
 	defer p.mu.Unlock()
 	var key any = p.key
 	if p.alg == jose.HS256 {
-		key = hmacSecret
+		key = []byte(hmacSecret)
 	}
 	s, err := jose.NewSigner(jose.SigningKey{Algorithm: p.alg, Key: key},
 		(&jose.SignerOptions{}).WithHeader("kid", p.kid))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("create fixture signer: %w", err)
 	}
 	b, err := json.Marshal(p.claims)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("marshal fixture claims: %w", err)
 	}
 	o, err := s.Sign(b)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("sign fixture claims: %w", err)
 	}
-	return o.CompactSerialize()
+	compact, err := o.CompactSerialize()
+	if err != nil {
+		return "", fmt.Errorf("serialize fixture token: %w", err)
+	}
+	return compact, nil
+}
+
+const (
+	fixtureRSAKeyBits           = 2048
+	fixtureTokenLifetimeSeconds = 600
+)
+
+func encodeResponse(w http.ResponseWriter, value any) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return
+	}
+	_, _ = w.Write(append(data, '\n'))
 }

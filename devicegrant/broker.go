@@ -164,7 +164,7 @@ func (b *Broker[R, G]) Start(request R) (Codes, error) {
 	for range b.cfg.MaxAttempts {
 		var raw [deviceBytes + 8]byte
 		if _, err := io.ReadFull(b.cfg.Rand, raw[:]); err != nil {
-			return Codes{}, err
+			return Codes{}, fmt.Errorf("devicegrant: read code entropy: %w", err)
 		}
 		n := binary.BigEndian.Uint64(raw[deviceBytes:])
 		// Reject the incomplete last block so every short code is equiprobable.

@@ -6,6 +6,7 @@ package scimtest
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -70,7 +71,8 @@ func (d *Directory) init() {
 }
 
 // page selects the keys of items that keep, in order, after after.
-func page[T any](items map[string]T, keep func(T) bool, after string, limit, size int) (out []T, total int, next string) {
+func page[T any](items map[string]T, keep func(T) bool, after string, limit, size int) ([]T, int, string) {
+	var next string
 	keys := make([]string, 0, len(items))
 	for k, v := range items {
 		if keep(v) {
@@ -78,7 +80,7 @@ func page[T any](items map[string]T, keep func(T) bool, after string, limit, siz
 		}
 	}
 	slices.Sort(keys)
-	total = len(keys)
+	total := len(keys)
 	i, found := slices.BinarySearch(keys, after)
 	if found {
 		i++
@@ -91,6 +93,10 @@ func page[T any](items map[string]T, keep func(T) bool, after string, limit, siz
 		keys = keys[:limit]
 		next = keys[limit-1]
 	}
+	if len(keys) == 0 {
+		return nil, total, next
+	}
+	out := make([]T, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, items[k])
 	}
@@ -154,7 +160,7 @@ func (d *Directory) ReplaceUserIf(_ context.Context, id, version string, a scim.
 	case !ok:
 		return scim.User{}, notFound()
 	case version != "" && u.Version != version:
-		return scim.User{}, scim.PreconditionFailed()
+		return scim.User{}, fmt.Errorf("%w", scim.PreconditionFailed())
 	}
 	if err := d.unique(id, a); err != nil {
 		return scim.User{}, err
@@ -180,7 +186,7 @@ func (d *Directory) DeleteUserIf(_ context.Context, id, version string) error {
 	case !ok:
 		return notFound()
 	case version != "" && u.Version != version:
-		return scim.PreconditionFailed()
+		return fmt.Errorf("%w", scim.PreconditionFailed())
 	}
 	delete(d.users, id)
 	for gid, g := range d.groups {
@@ -263,23 +269,9 @@ func (d *Directory) UpdateGroupIf(_ context.Context, id, version string, ops []s
 	case !ok:
 		return scim.Group{}, notFound()
 	case version != "" && g.Version != version:
-		return scim.Group{}, scim.PreconditionFailed()
+		return scim.Group{}, fmt.Errorf("%w", scim.PreconditionFailed())
 	}
-	g.Members = slices.Clone(g.Members)
-	for _, o := range ops {
-		switch {
-		case o.Path == scim.PathDisplayName:
-			g.DisplayName = o.Value
-		case o.Path == scim.PathExternalID:
-			g.ExternalID = o.Value
-		case o.Op == scim.OpReplace:
-			g.Members = union(nil, o.Members)
-		case o.Op == scim.OpAdd:
-			g.Members = union(g.Members, o.Members)
-		case o.Op == scim.OpRemove:
-			g.Members = slices.DeleteFunc(g.Members, func(m string) bool { return slices.Contains(o.Members, m) })
-		}
-	}
+	applyGroupOps(&g, ops)
 	if err := d.uniqueGroup(id, g.ExternalID); err != nil {
 		return scim.Group{}, err
 	}
@@ -304,8 +296,26 @@ func (d *Directory) DeleteGroupIf(_ context.Context, id, version string) error {
 	case !ok:
 		return notFound()
 	case version != "" && g.Version != version:
-		return scim.PreconditionFailed()
+		return fmt.Errorf("%w", scim.PreconditionFailed())
 	}
 	delete(d.groups, id)
 	return nil
+}
+
+func applyGroupOps(g *scim.Group, ops []scim.GroupOp) {
+	g.Members = slices.Clone(g.Members)
+	for _, o := range ops {
+		switch {
+		case o.Path == scim.PathDisplayName:
+			g.DisplayName = o.Value
+		case o.Path == scim.PathExternalID:
+			g.ExternalID = o.Value
+		case o.Op == scim.OpReplace:
+			g.Members = union(nil, o.Members)
+		case o.Op == scim.OpAdd:
+			g.Members = union(g.Members, o.Members)
+		case o.Op == scim.OpRemove:
+			g.Members = slices.DeleteFunc(g.Members, func(m string) bool { return slices.Contains(o.Members, m) })
+		}
+	}
 }

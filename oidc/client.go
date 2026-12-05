@@ -199,13 +199,24 @@ func (b *boundedBody) Read(p []byte) (int, error) {
 	if b.remaining < 0 {
 		return n, fmt.Errorf("%w: response exceeds byte limit", ErrProviderResponse)
 	}
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err == io.EOF {
+		return n, io.EOF
+	}
+	if errors.Is(err, io.EOF) {
+		return n, fmt.Errorf("%w", err)
+	}
+	if err != nil {
 		return n, unavailable(err)
 	}
-	return n, err
+	return n, nil
 }
 
-func (b *boundedBody) Close() error { return b.rc.Close() }
+func (b *boundedBody) Close() error {
+	if err := b.rc.Close(); err != nil {
+		return fmt.Errorf("close provider response: %w", err)
+	}
+	return nil
+}
 
 // HTTP client deadlines can arise outside the RoundTripper and body reader.
 func httpError(ctx context.Context, err error) error {
@@ -311,44 +322,59 @@ func (c *Client) provider(ctx context.Context, issuer string) (*provider, error)
 			c.cache[issuer] = slot
 		}
 		cached := slot.value
-		if cached != nil && (now.Before(cached.expires) ||
-			(now.Before(slot.retryAt) && now.Before(cached.expires.Add(c.options.StaleGrace)))) {
+		if slot.usable(now, c.options.StaleGrace) {
 			c.mu.Unlock()
 			return cached, nil
 		}
 		if inFlight := slot.busy; inFlight != nil {
 			c.mu.Unlock()
-			select {
-			case <-inFlight:
-				continue
-			case <-ctx.Done():
-				return nil, unavailable(ctx.Err())
+			if err := waitForDiscovery(ctx, inFlight); err != nil {
+				return nil, err
 			}
+			continue
 		}
 		slot.busy = make(chan struct{})
 		c.mu.Unlock()
 
-		next, err := c.loadProvider(ctx, issuer, cached)
-		now = c.options.Now()
-		ctxErr := ctx.Err()
-		c.mu.Lock()
-		switch {
-		case ctxErr != nil:
-			next, err = nil, unavailable(ctxErr)
-		case err == nil:
-			slot.value, slot.retryAt = next, time.Time{}
-		case cached != nil && now.Before(cached.expires.Add(c.options.StaleGrace)):
-			slot.retryAt = now.Add(c.options.RefreshGap)
-			next, err = cached, nil
-		}
-		if slot.value == nil {
-			delete(c.cache, issuer)
-		}
-		close(slot.busy)
-		slot.busy = nil
-		c.mu.Unlock()
-		return next, err
+		return c.refreshProvider(ctx, issuer, slot, cached)
 	}
+}
+
+func (slot *discoveryCache) usable(now time.Time, grace time.Duration) bool {
+	return slot.value != nil && (now.Before(slot.value.expires) ||
+		(now.Before(slot.retryAt) && now.Before(slot.value.expires.Add(grace))))
+}
+
+func waitForDiscovery(ctx context.Context, inFlight <-chan struct{}) error {
+	select {
+	case <-inFlight:
+		return nil
+	case <-ctx.Done():
+		return unavailable(ctx.Err())
+	}
+}
+
+func (c *Client) refreshProvider(ctx context.Context, issuer string, slot *discoveryCache, cached *provider) (*provider, error) {
+	next, err := c.loadProvider(ctx, issuer, cached)
+	now := c.options.Now()
+	ctxErr := ctx.Err()
+	c.mu.Lock()
+	switch {
+	case ctxErr != nil:
+		next, err = nil, unavailable(ctxErr)
+	case err == nil:
+		slot.value, slot.retryAt = next, time.Time{}
+	case cached != nil && now.Before(cached.expires.Add(c.options.StaleGrace)):
+		slot.retryAt = now.Add(c.options.RefreshGap)
+		next, err = cached, nil
+	}
+	if slot.value == nil {
+		delete(c.cache, issuer)
+	}
+	close(slot.busy)
+	slot.busy = nil
+	c.mu.Unlock()
+	return next, err
 }
 
 func (c *Client) loadProvider(ctx context.Context, issuer string, previous *provider) (*provider, error) {
@@ -371,22 +397,8 @@ func (c *Client) loadProvider(ctx context.Context, issuer string, previous *prov
 	if doc.Issuer != issuer {
 		return nil, fmt.Errorf("%w: discovery issuer mismatch", ErrProviderResponse)
 	}
-	auth := parseHTTPS(doc.AuthURL)
-	if auth == nil || parseHTTPS(doc.TokenURL) == nil || parseHTTPS(doc.JWKSURL) == nil {
-		return nil, fmt.Errorf("%w: missing or non-HTTPS discovery endpoint", ErrProviderResponse)
-	}
-	query, err := url.ParseQuery(auth.RawQuery)
-	if err != nil {
-		return nil, fmt.Errorf("%w: malformed authorization endpoint query", ErrProviderResponse)
-	}
-	reserved := []string{"client_id", "redirect_uri", "response_type", "scope", "state", "nonce", "code_challenge", "code_challenge_method", "acr_values"}
-	if slices.ContainsFunc(reserved, query.Has) {
-		return nil, fmt.Errorf("%w: authorization endpoint includes a reserved request parameter", ErrProviderResponse)
-	}
-	for _, endpoint := range []string{doc.UserInfoURL, doc.EndSessionURL, doc.RevocationURL, doc.DeviceAuthorizationURL} {
-		if endpoint != "" && parseHTTPS(endpoint) == nil {
-			return nil, fmt.Errorf("%w: invalid optional discovery endpoint", ErrProviderResponse)
-		}
+	if err := validateDiscovery(doc.Discovery); err != nil {
+		return nil, err
 	}
 	next := &provider{meta: doc.Discovery, expires: c.options.Now().Add(c.options.DiscoveryTTL)}
 	if previous != nil && previous.meta.JWKSURL == doc.JWKSURL {
@@ -395,6 +407,27 @@ func (c *Client) loadProvider(ctx context.Context, issuer string, previous *prov
 		next.keys = newKeySet(doc.JWKSURL, c.hc, &c.options)
 	}
 	return next, nil
+}
+
+func validateDiscovery(doc Discovery) error {
+	auth := parseHTTPS(doc.AuthURL)
+	if auth == nil || parseHTTPS(doc.TokenURL) == nil || parseHTTPS(doc.JWKSURL) == nil {
+		return fmt.Errorf("%w: missing or non-HTTPS discovery endpoint", ErrProviderResponse)
+	}
+	query, err := url.ParseQuery(auth.RawQuery)
+	if err != nil {
+		return fmt.Errorf("%w: malformed authorization endpoint query", ErrProviderResponse)
+	}
+	reserved := []string{"client_id", "redirect_uri", "response_type", "scope", "state", "nonce", "code_challenge", "code_challenge_method", "acr_values"}
+	if slices.ContainsFunc(reserved, query.Has) {
+		return fmt.Errorf("%w: authorization endpoint includes a reserved request parameter", ErrProviderResponse)
+	}
+	for _, endpoint := range []string{doc.UserInfoURL, doc.EndSessionURL, doc.RevocationURL, doc.DeviceAuthorizationURL} {
+		if endpoint != "" && parseHTTPS(endpoint) == nil {
+			return fmt.Errorf("%w: invalid optional discovery endpoint", ErrProviderResponse)
+		}
+	}
+	return nil
 }
 
 // Discover retrieves the issuer's validated discovery metadata.

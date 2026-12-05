@@ -32,14 +32,6 @@ func start(t *testing.T, b *devicegrant.Broker[string, int], request string, lim
 	return codes.DeviceCode, codes.UserCode
 }
 
-// nowClock reads *now; the broker never arms timers.
-type nowClock struct{ now *time.Time }
-
-func (c nowClock) Now() time.Time { return *c.now }
-func (nowClock) AfterFunc(time.Duration, func()) timeshim.Timer {
-	panic("broker armed a timer")
-}
-
 func poll(t *testing.T, b *devicegrant.Broker[string, int], d string, want devicegrant.Status, name string, value int) {
 	t.Helper()
 	r := b.Poll(d)
@@ -50,6 +42,7 @@ func poll(t *testing.T, b *devicegrant.Broker[string, int], d string, want devic
 }
 
 func TestCodes(t *testing.T) {
+	t.Parallel()
 	b := devicegrant.New[string, int](devicegrant.Config{})
 	d, u := start(t, b, "terminal", 1)
 	raw, err := base64.RawURLEncoding.DecodeString(d)
@@ -68,20 +61,21 @@ func TestCodes(t *testing.T) {
 }
 
 func TestLifecycle(t *testing.T) {
-	var now time.Time
-	b := devicegrant.New[string, int](devicegrant.Config{Clock: nowClock{&now}})
+	t.Parallel()
+	clock := timeshim.NewFake(time.Time{})
+	b := devicegrant.New[string, int](devicegrant.Config{Clock: clock})
 	d, u := start(t, b, "terminal", 1)
 	typed := strings.ToLower(strings.ReplaceAll(u, "-", " "))
 	req, ok := b.Lookup(typed)
-	if !ok || req.Value != "terminal" || req.CreatedAt != now || req.ExpiresAt != now.Add(devicegrant.DefaultTTL) {
+	if !ok || req.Value != "terminal" || req.CreatedAt != clock.Now() || req.ExpiresAt != clock.Now().Add(devicegrant.DefaultTTL) {
 		t.Fatal("approval metadata")
 	}
 	poll(t, b, d, devicegrant.Pending, "terminal", 0)
-	now = now.Add(devicegrant.DefaultInterval - time.Nanosecond)
+	clock.Advance(devicegrant.DefaultInterval - time.Nanosecond)
 	poll(t, b, d, devicegrant.SlowDown, "terminal", 0)
-	now = now.Add(time.Nanosecond)
+	clock.Advance(time.Nanosecond)
 	poll(t, b, d, devicegrant.SlowDown, "terminal", 0)
-	now = now.Add(devicegrant.DefaultInterval)
+	clock.Advance(devicegrant.DefaultInterval)
 	poll(t, b, d, devicegrant.Pending, "terminal", 0)
 	mint := func(got devicegrant.Request[string]) (int, error) {
 		if got != req {
@@ -96,15 +90,7 @@ func TestLifecycle(t *testing.T) {
 	if err := b.Approve(typed, mint); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := b.Lookup(u); ok {
-		t.Fatal("decided request visible")
-	}
-	if err := b.Deny(u); !errors.Is(err, devicegrant.ErrNotPending) {
-		t.Fatal(err)
-	}
-	if _, err := b.Start("second"); !errors.Is(err, devicegrant.ErrFull) {
-		t.Fatal("uncollected grant lost capacity")
-	}
+	assertDecidedRequest(t, b, u)
 	poll(t, b, d, devicegrant.Approved, "terminal", 17)
 	poll(t, b, d, devicegrant.Expired, "", 0)
 	if b.Active() != 0 {
@@ -113,8 +99,9 @@ func TestLifecycle(t *testing.T) {
 }
 
 func TestExpiry(t *testing.T) {
-	var now time.Time
-	b := devicegrant.New[string, int](devicegrant.Config{Clock: nowClock{&now}, TTL: time.Minute, Interval: time.Second})
+	t.Parallel()
+	clock := timeshim.NewFake(time.Time{})
+	b := devicegrant.New[string, int](devicegrant.Config{Clock: clock, TTL: time.Minute, Interval: time.Second})
 	d1, u1 := start(t, b, "pending", 3)
 	d2, u2 := start(t, b, "approved", 3)
 	d3, u3 := start(t, b, "denied", 3)
@@ -124,12 +111,12 @@ func TestExpiry(t *testing.T) {
 	if err := b.Deny(u3); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(time.Minute - time.Nanosecond)
+	clock.Advance(time.Minute - time.Nanosecond)
 	if b.Active() != 3 {
 		t.Fatal("early eviction")
 	}
 	poll(t, b, d1, devicegrant.Pending, "pending", 0)
-	now = now.Add(time.Nanosecond)
+	clock.Advance(time.Nanosecond)
 	start(t, b, "next", 1)
 	for _, u := range []string{u1, u2, u3} {
 		if _, ok := b.Lookup(u); ok {
@@ -142,7 +129,7 @@ func TestExpiry(t *testing.T) {
 	for _, d := range []string{d1, d2, d3} {
 		poll(t, b, d, devicegrant.Expired, "", 0)
 	}
-	now = now.Add(time.Minute)
+	clock.Advance(time.Minute)
 	if b.Active() != 0 {
 		t.Fatal("idle entries retained")
 	}
@@ -156,6 +143,7 @@ func sample(key byte, user uint64) []byte {
 }
 
 func TestEntropy(t *testing.T) {
+	t.Parallel()
 	buf := new(bytes.Buffer)
 	for _, s := range [][]byte{sample(1, 0), sample(2, 0), sample(1, 1), sample(3, math.MaxUint64), sample(2, 1)} {
 		buf.Write(s)
@@ -177,7 +165,11 @@ func TestEntropy(t *testing.T) {
 	if codes, err := b.Start("partial"); codes != (devicegrant.Codes{}) || !errors.Is(err, io.ErrUnexpectedEOF) || b.Active() != 0 {
 		t.Fatal("partial read published codes")
 	}
-	b = devicegrant.New[string, int](devicegrant.Config{Rand: bytes.NewReader(make([]byte, 80)), MaxAttempts: 1})
+}
+
+func TestEntropyCollisionLimit(t *testing.T) {
+	t.Parallel()
+	b := devicegrant.New[string, int](devicegrant.Config{Rand: bytes.NewReader(make([]byte, 80)), MaxAttempts: 1})
 	start(t, b, "existing", 0)
 	if codes, err := b.Start("duplicate"); codes != (devicegrant.Codes{}) || !errors.Is(err, devicegrant.ErrEntropy) || b.Active() != 1 {
 		t.Fatal("collision did not fail atomically")
@@ -185,6 +177,7 @@ func TestEntropy(t *testing.T) {
 }
 
 func TestBrokerFormatting(t *testing.T) {
+	t.Parallel()
 	b := devicegrant.New[string, string](devicegrant.Config{})
 	codes, err := b.Start("sensitive request")
 	if err != nil {
@@ -206,6 +199,7 @@ func TestBrokerFormatting(t *testing.T) {
 }
 
 func TestConcurrentDecisionAndCollection(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		b := devicegrant.New[string, int](devicegrant.Config{})
 		d, u := start(t, b, "first", 0)
@@ -240,35 +234,12 @@ func TestConcurrentDecisionAndCollection(t *testing.T) {
 		if minted != 1 || e1 != nil || !errors.Is(e2, devicegrant.ErrNotPending) {
 			t.Fatal("competing decision was not serialized")
 		}
-		var wg sync.WaitGroup
-		results := make(chan devicegrant.Status, 8)
-		for range cap(results) {
-			wg.Go(func() {
-				r := b.Poll(d)
-				st, g := r.Status, r.Grant
-				if (st == devicegrant.Approved) != (g == 1) {
-					t.Error("unexpected grant")
-				}
-				results <- st
-			})
-		}
-		wg.Wait()
-		close(results)
-		approved := 0
-		for st := range results {
-			if st == devicegrant.Approved {
-				approved++
-			} else if st != devicegrant.Expired {
-				t.Fatal(st)
-			}
-		}
-		if approved != 1 || b.Active() != 0 {
-			t.Fatal("grant must be collected once")
-		}
+		assertConcurrentCollection(t, b, d)
 	})
 }
 
 func TestDecisionCrossingExpiry(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		b := devicegrant.New[string, int](devicegrant.Config{TTL: time.Second})
 		d, u := start(t, b, "first", 1)
@@ -300,6 +271,7 @@ func TestDecisionCrossingExpiry(t *testing.T) {
 }
 
 func TestWaitForBroker(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		b := devicegrant.New[string, int](devicegrant.Config{Interval: 2 * time.Second})
 		d, u := start(t, b, "console", 1)
@@ -325,6 +297,7 @@ func TestWaitForBroker(t *testing.T) {
 }
 
 func TestDefaultCapacity(t *testing.T) {
+	t.Parallel()
 	// Construct distinct device and user codes without relying on entropy.
 	buf := new(bytes.Buffer)
 	for i := range devicegrant.DefaultLimit {
@@ -339,5 +312,47 @@ func TestDefaultCapacity(t *testing.T) {
 	}
 	if codes, err := b.Start("one too many"); codes != (devicegrant.Codes{}) || !errors.Is(err, devicegrant.ErrFull) {
 		t.Fatal("default capacity was not enforced before reading entropy")
+	}
+}
+
+func assertDecidedRequest(t *testing.T, b *devicegrant.Broker[string, int], u string) {
+	t.Helper()
+	if _, ok := b.Lookup(u); ok {
+		t.Fatal("decided request visible")
+	}
+	if err := b.Deny(u); !errors.Is(err, devicegrant.ErrNotPending) {
+		t.Fatal(err)
+	}
+	if _, err := b.Start("second"); !errors.Is(err, devicegrant.ErrFull) {
+		t.Fatal("uncollected grant lost capacity")
+	}
+}
+
+func assertConcurrentCollection(t *testing.T, b *devicegrant.Broker[string, int], d string) {
+	t.Helper()
+	var wg sync.WaitGroup
+	results := make(chan devicegrant.Status, 8)
+	for range cap(results) {
+		wg.Go(func() {
+			r := b.Poll(d)
+			st, g := r.Status, r.Grant
+			if (st == devicegrant.Approved) != (g == 1) {
+				t.Error("unexpected grant")
+			}
+			results <- st
+		})
+	}
+	wg.Wait()
+	close(results)
+	approved := 0
+	for st := range results {
+		if st == devicegrant.Approved {
+			approved++
+		} else if st != devicegrant.Expired {
+			t.Fatal(st)
+		}
+	}
+	if approved != 1 || b.Active() != 0 {
+		t.Fatal("grant must be collected once")
 	}
 }

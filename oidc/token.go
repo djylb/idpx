@@ -50,21 +50,30 @@ func checkCodeFlow(ctx context.Context, cfg Config, request AuthRequest) error {
 	if err := checkClient(ctx, cfg); err != nil {
 		return err
 	}
-	u, err := url.Parse(cfg.RedirectURL)
-	if err != nil || !u.IsAbs() || u.User != nil || u.Fragment != "" || strings.Contains(cfg.RedirectURL, "#") ||
-		((u.Scheme == "http" || u.Scheme == "https") && u.Hostname() == "") {
-		return fmt.Errorf("%w: an absolute redirect URL without credentials or fragment is required", ErrConfig)
+	if err := checkRedirectURL(cfg.RedirectURL); err != nil {
+		return err
 	}
 	verifier := request.Verifier
-	if len(verifier) < 43 || len(verifier) > 128 || strings.ContainsFunc(verifier, func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("-._~", r)
-	}) {
+	if len(verifier) < 43 || len(verifier) > 128 || strings.ContainsFunc(verifier, invalidVerifierRune) {
 		return fmt.Errorf("%w: invalid PKCE verifier", ErrConfig)
 	}
 	if request.State == "" || request.Nonce == "" {
 		return fmt.Errorf("%w: state and nonce are required", ErrConfig)
 	}
 	return nil
+}
+
+func checkRedirectURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.User != nil || u.Fragment != "" || strings.Contains(raw, "#") ||
+		((u.Scheme == "http" || u.Scheme == "https") && u.Hostname() == "") {
+		return fmt.Errorf("%w: an absolute redirect URL without credentials or fragment is required", ErrConfig)
+	}
+	return nil
+}
+
+func invalidVerifierRune(r rune) bool {
+	return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("-._~", r)
 }
 
 // AuthURL builds the authorization code request with PKCE S256. The caller
@@ -133,7 +142,7 @@ func (c *Client) Exchange(ctx context.Context, cfg Config, code string, request 
 	if id.AccessTokenHash != "" && id.VerifyAccessToken(t.AccessToken) != nil {
 		return nil, fmt.Errorf("%w: access token hash mismatch", ErrInvalidToken)
 	}
-	if (t.TokenType != "" && !strings.EqualFold(t.TokenType, "Bearer")) || !validBearer(t.AccessToken) {
+	if !t.validBearer() {
 		return nil, fmt.Errorf("%w: invalid bearer token", ErrProviderResponse)
 	}
 	return &Token{Claims: cl, Expiry: expiry, client: c, issuer: cfg.Issuer, audience: cfg.ClientID, subject: id.Subject, access: t.AccessToken}, nil
@@ -146,6 +155,10 @@ func validBearer(token string) bool {
 	return value != "" && !strings.ContainsFunc(value, func(r rune) bool {
 		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("-._~+/", r)
 	})
+}
+
+func (t tokenResponse) validBearer() bool {
+	return (t.TokenType == "" || strings.EqualFold(t.TokenType, "Bearer")) && validBearer(t.AccessToken)
 }
 
 type tokenResponse struct {
@@ -188,18 +201,13 @@ func (c *Client) exchangeCode(ctx context.Context, endpoint string, cfg Config, 
 		return tokenResponse{}, time.Time{}, reqErr
 	}
 
+	return c.decodeTokenResponse(res, body)
+}
+
+func (c *Client) decodeTokenResponse(res *http.Response, body []byte) (tokenResponse, time.Time, error) {
 	t, wellFormed := parseTokenResponse(res.Header.Get("Content-Type"), body)
-	status := res.StatusCode
-	switch {
-	case unavailableHTTP(status) || t.ErrorCode == "server_error" || t.ErrorCode == "temporarily_unavailable":
-		return tokenResponse{}, time.Time{}, fmt.Errorf("%w: HTTP status %d", ErrUnavailable, status)
-	case t.ErrorCode != "" || status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return tokenResponse{}, time.Time{}, fmt.Errorf("%w: HTTP status %d", ErrAuthorization, status)
-	case status < 200 || status >= 300:
-		return tokenResponse{}, time.Time{}, classifyHTTP(status)
-	case !wellFormed:
-		// The parse error itself is dropped: it can quote untrusted response fields.
-		return tokenResponse{}, time.Time{}, fmt.Errorf("%w: malformed token response", ErrProviderResponse)
+	if err := tokenResponseError(res.StatusCode, t.ErrorCode, wellFormed); err != nil {
+		return tokenResponse{}, time.Time{}, err
 	}
 	var expiry time.Time
 	if t.ExpiresIn != nil {
@@ -212,10 +220,26 @@ func (c *Client) exchangeCode(ctx context.Context, endpoint string, cfg Config, 
 	return t, expiry, nil
 }
 
+func tokenResponseError(status int, code string, wellFormed bool) error {
+	switch {
+	case unavailableHTTP(status) || code == "server_error" || code == "temporarily_unavailable":
+		return fmt.Errorf("%w: HTTP status %d", ErrUnavailable, status)
+	case code != "" || status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return fmt.Errorf("%w: HTTP status %d", ErrAuthorization, status)
+	case status < 200 || status >= 300:
+		return classifyHTTP(status)
+	case !wellFormed:
+		// The parse error itself is dropped: it can quote untrusted response fields.
+		return fmt.Errorf("%w: malformed token response", ErrProviderResponse)
+	}
+	return nil
+}
+
 // parseTokenResponse decodes a token endpoint response. A malformed JSON
 // body still yields the fields decoded before the error, so an error code
 // keeps its classification; ok reports whether the whole body was valid.
-func parseTokenResponse(contentType string, body []byte) (t tokenResponse, ok bool) {
+func parseTokenResponse(contentType string, body []byte) (tokenResponse, bool) {
+	var t tokenResponse
 	mediaType, _, _ := mime.ParseMediaType(contentType)
 	switch mediaType {
 	case "application/x-www-form-urlencoded", "text/plain":
@@ -235,7 +259,8 @@ func parseTokenResponse(contentType string, body []byte) (t tokenResponse, ok bo
 		}
 		return t, true
 	default:
-		return t, json.Unmarshal(body, &t) == nil
+		err := json.Unmarshal(body, &t)
+		return t, err == nil
 	}
 }
 
@@ -319,6 +344,10 @@ func (c *Client) validateClaims(cfg Config, cl map[string]any, issuer string, au
 	if expiry.IsZero() || !now.Add(-cfg.ClockSkew).Before(expiry) || issued.IsZero() || issued.After(latest) {
 		return fmt.Errorf("%w: missing or invalid expiration or issued-at claim", ErrInvalidToken)
 	}
+	return validateNotBefore(cl, latest)
+}
+
+func validateNotBefore(cl map[string]any, latest time.Time) error {
 	if value, present := cl["nbf"]; present {
 		n, ok := value.(json.Number)
 		if !ok {
@@ -390,27 +419,33 @@ func (c *Client) UserInfo(ctx context.Context, token *Token) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	if p.meta.UserInfoURL == "" {
+	res, err := c.requestUserInfo(ctx, p.meta.UserInfoURL, token.access)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	return decodeUserInfo(ctx, p, token, res)
+}
+
+func (c *Client) requestUserInfo(ctx context.Context, endpoint, access string) (*http.Response, error) {
+	if endpoint == "" {
 		return nil, fmt.Errorf("%w: UserInfo endpoint: %w", ErrProviderResponse, errors.ErrUnsupported)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.meta.UserInfoURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: UserInfo request: %w", ErrProviderResponse, err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token.access)
+	req.Header.Set("Authorization", "Bearer "+access)
 	res, err := c.hc.Do(req)
 	if err != nil {
 		return nil, httpError(ctx, err)
 	}
-	defer func() { _ = res.Body.Close() }()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, unavailable(ctxErr)
-	}
-	if res.StatusCode != http.StatusOK {
-		if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
-			return nil, ErrAuthorization
-		}
-		return nil, classifyHTTP(res.StatusCode)
+	return res, nil
+}
+
+func decodeUserInfo(ctx context.Context, p *provider, token *Token, res *http.Response) (map[string]any, error) {
+	if err := checkUserInfoStatus(ctx, res.StatusCode); err != nil {
+		return nil, err
 	}
 	body, readErr := io.ReadAll(res.Body)
 	if reqErr := httpError(ctx, readErr); reqErr != nil {
@@ -419,23 +454,45 @@ func (c *Client) UserInfo(ctx context.Context, token *Token) (map[string]any, er
 	mediaType, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	signed := mediaType == "application/jwt"
 	if signed {
-		body, err = p.keys.verifySignature(ctx, string(body))
+		verified, err := p.keys.verifySignature(ctx, string(body))
 		if err != nil {
 			return nil, err
 		}
+		body = verified
 	}
 	cl, err := decodeClaims(body)
 	if err != nil {
 		return nil, fmt.Errorf("%w: UserInfo: %w", ErrProviderResponse, err)
 	}
-	issuer, _ := cl["iss"].(string)
-	if signed && (issuer != token.issuer || !hasAudience(cl["aud"], token.audience)) {
-		return nil, fmt.Errorf("%w: signed UserInfo issuer or audience mismatch", ErrInvalidToken)
-	}
-	if sub, _ := cl["sub"].(string); sub != token.subject {
-		return nil, fmt.Errorf("%w: UserInfo subject mismatch", ErrInvalidToken)
+	if err := validateUserInfo(cl, token, signed); err != nil {
+		return nil, err
 	}
 	return cl, nil
+}
+
+func checkUserInfoStatus(ctx context.Context, status int) error {
+	if err := ctx.Err(); err != nil {
+		return unavailable(err)
+	}
+	switch status {
+	case http.StatusOK:
+		return nil
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return ErrAuthorization
+	default:
+		return classifyHTTP(status)
+	}
+}
+
+func validateUserInfo(cl map[string]any, token *Token, signed bool) error {
+	issuer, _ := cl["iss"].(string)
+	if signed && (issuer != token.issuer || !hasAudience(cl["aud"], token.audience)) {
+		return fmt.Errorf("%w: signed UserInfo issuer or audience mismatch", ErrInvalidToken)
+	}
+	if sub, _ := cl["sub"].(string); sub != token.subject {
+		return fmt.Errorf("%w: UserInfo subject mismatch", ErrInvalidToken)
+	}
+	return nil
 }
 
 func hasAudience(value any, clientID string) bool {
@@ -470,10 +527,12 @@ func decodeClaims(raw []byte) (map[string]any, error) {
 	d.UseNumber()
 	var cl map[string]any
 	if err := d.Decode(&cl); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode claims: %w", err)
 	}
 	if cl == nil || !errors.Is(d.Decode(new(any)), io.EOF) {
-		return nil, errors.New("expected a single claims object")
+		return nil, errClaimsObject
 	}
 	return cl, nil
 }
+
+var errClaimsObject = errors.New("expected a single claims object")

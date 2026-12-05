@@ -1,14 +1,17 @@
-package scim
+package scim_test
 
 import (
 	"testing"
 	"time"
+
+	"github.com/djylb/idpx/scim"
 )
 
 // TestFilter evaluates the RFC 7644 §3.4.2.2 grammar against one user.
 func TestFilter(t *testing.T) {
-	u := User{ID: "U1", Created: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Version: "7",
-		UserAttrs: UserAttrs{ExternalID: "Ext", UserName: "Ann.Lee", Email: "ann@example.com", Active: true}}
+	t.Parallel()
+	u := scim.User{ID: "U1", Created: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Version: "7",
+		UserAttrs: scim.UserAttrs{ExternalID: "Ext", UserName: "Ann.Lee", Email: "ann@example.com", Active: true}}
 	for _, tc := range []struct {
 		f    string
 		want bool
@@ -49,12 +52,12 @@ func TestFilter(t *testing.T) {
 		{`displayName eq "a and b"`, false},
 		{`urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber pr`, false},
 	} {
-		n, err := parseFilter(tc.f, SchemaUser)
+		n, err := scim.ParseFilterForTest(tc.f, scim.SchemaUser)
 		if err != nil {
 			t.Errorf("%s: %v", tc.f, err)
 			continue
 		}
-		if got := n.match(userView(&u)); got != tc.want {
+		if got := scim.MatchUserForTest(n, &u); got != tc.want {
 			t.Errorf("%s: %v", tc.f, got)
 		}
 	}
@@ -64,13 +67,14 @@ func TestFilter(t *testing.T) {
 		`emails[value eq "a" and x[y eq "z"]]`, `active gt true`, `userName co null`, `userName eq "\x41"`,
 		`a.b.c eq "x"`,
 	} {
-		if _, err := parseFilter(bad, SchemaUser); err == nil {
+		if _, err := scim.ParseFilterForTest(bad, scim.SchemaUser); err == nil {
 			t.Errorf("%s: parsed", bad)
 		}
 	}
 }
 
 func TestHint(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		f, attr, val string
 		exactly      bool
@@ -82,11 +86,11 @@ func TestHint(t *testing.T) {
 		{`userName co "a"`, "", "", false},
 		{`emails.value eq "a"`, "", "", false},
 	} {
-		n, err := parseFilter(tc.f, SchemaUser)
+		n, err := scim.ParseFilterForTest(tc.f, scim.SchemaUser)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if a, v, ex := hint(n, "id", "externalid", "username"); a != tc.attr || v != tc.val || ex != tc.exactly {
+		if a, v, ex := scim.HintForTest(n, "id", "externalid", "username"); a != tc.attr || v != tc.val || ex != tc.exactly {
 			t.Errorf("%s: %q %q %v", tc.f, a, v, ex)
 		}
 	}
@@ -96,10 +100,10 @@ func FuzzFilter(f *testing.F) {
 	for _, s := range []string{`userName eq "a"`, `emails[type eq "work" and value co "@"]`, `not (a pr) or (b gt 1)`} {
 		f.Add(s)
 	}
-	u := User{ID: "u", UserAttrs: UserAttrs{UserName: "a", Email: "e"}}
+	u := scim.User{ID: "u", UserAttrs: scim.UserAttrs{UserName: "a", Email: "e"}}
 	f.Fuzz(func(_ *testing.T, s string) {
-		if n, err := parseFilter(s, SchemaUser); err == nil && n != nil {
-			n.match(userView(&u))
+		if n, err := scim.ParseFilterForTest(s, scim.SchemaUser); err == nil && scim.FilterPresentForTest(n) {
+			scim.MatchUserForTest(n, &u)
 		}
 	})
 }

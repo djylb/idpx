@@ -3,6 +3,7 @@ package scim
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,13 +30,18 @@ type node interface {
 	match(v view) bool
 }
 
-type andNode struct{ l, r node }
-type orNode struct{ l, r node }
-type notNode struct{ x node }
+// filter holds a parsed expression. Its zero value represents an absent filter.
+type filter struct{ node }
+
+func (f filter) empty() bool { return f.node == nil }
+
+type andNode struct{ l, r filter }
+type orNode struct{ l, r filter }
+type notNode struct{ x filter }
 
 // cmpNode is attr[.sub] op value; op "pr" has no value.
 type cmpNode struct {
-	val       any // string, bool, float64 or nil (null)
+	val       any // string, bool, float64 or nullValue
 	attr, sub string
 	op        string
 }
@@ -43,7 +49,7 @@ type cmpNode struct {
 // valueNode is attr[filter]: some value of the complex attribute attr
 // matches the inner filter (whose attributes are sub-attributes).
 type valueNode struct {
-	f    node
+	f    filter
 	attr string
 }
 
@@ -57,26 +63,16 @@ func (n *cmpNode) match(v view) bool {
 		vals = subValues(vals, n.sub)
 	}
 	if n.op == "pr" {
-		for _, x := range vals {
-			if present(x) {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(vals, present)
 	}
-	if n.val == nil { // eq null: unassigned; ne null: assigned
+	if _, null := n.val.(nullValue); null { // eq null: unassigned; ne null: assigned
 		pr := (&cmpNode{attr: n.attr, sub: n.sub, op: "pr"}).match(v)
 		return n.op == "eq" && !pr || n.op == "ne" && pr
 	}
-	if n.op == "ne" && len(vals) == 0 {
-		return true // an unassigned attribute equals no value
-	}
-	for _, x := range vals {
-		if compare(x, n.op, n.val) {
-			return true
-		}
-	}
-	return false
+	// An unassigned attribute equals no value.
+	return (n.op == "ne" && len(vals) == 0) || slices.ContainsFunc(vals, func(x any) bool {
+		return compare(x, n.op, n.val)
+	})
 }
 
 func (n *valueNode) match(v view) bool {
@@ -147,15 +143,7 @@ func compare(x any, op string, want any) bool {
 		w, ok := want.(string)
 		return ok && compareString(string(x), op, w)
 	case time.Time:
-		w, ok := want.(string)
-		if !ok {
-			return false
-		}
-		t, err := time.Parse(time.RFC3339Nano, w)
-		if err != nil || x.IsZero() {
-			return false
-		}
-		return order(x.Compare(t), op)
+		return compareTime(x, op, want)
 	}
 	return false
 }
@@ -194,17 +182,17 @@ var errBadFilter = errors.New("scim: invalid filter")
 
 // parseFilter parses a filter whose attribute paths may carry the URN
 // of schema (empty: none). An empty filter is nil.
-func parseFilter(s, schema string) (node, error) {
+func parseFilter(s, schema string) (filter, error) {
 	if strings.TrimSpace(s) == "" {
-		return nil, nil
+		return filter{}, nil
 	}
 	p := &parser{s: s, schema: strings.ToLower(schema)}
 	n, err := p.or()
 	if err != nil {
-		return nil, err
+		return filter{}, err
 	}
 	if p.skip(); p.i != len(p.s) {
-		return nil, errBadFilter
+		return filter{}, errBadFilter
 	}
 	return n, nil
 }
@@ -252,35 +240,35 @@ func (p *parser) peek(c byte) bool {
 }
 
 // or = and *("or" and); and binds tighter (§3.4.2.2 precedence).
-func (p *parser) or() (node, error) {
+func (p *parser) or() (filter, error) {
 	l, err := p.and()
 	for err == nil && p.keyword("or") {
-		var r node
+		var r filter
 		if r, err = p.and(); err == nil {
-			l = orNode{l, r}
+			l = filter{orNode{l, r}}
 		}
 	}
 	return l, err
 }
 
-func (p *parser) and() (node, error) {
+func (p *parser) and() (filter, error) {
 	l, err := p.unary()
 	for err == nil && p.keyword("and") {
-		var r node
+		var r filter
 		if r, err = p.unary(); err == nil {
-			l = andNode{l, r}
+			l = filter{andNode{l, r}}
 		}
 	}
 	return l, err
 }
 
-func (p *parser) unary() (node, error) {
+func (p *parser) unary() (filter, error) {
 	if p.keyword("not") {
 		if !p.peek('(') {
-			return nil, errBadFilter
+			return filter{}, errBadFilter
 		}
 		x, err := p.group()
-		return notNode{x}, err
+		return filter{notNode{x}}, err
 	}
 	if p.peek('(') {
 		return p.group()
@@ -289,7 +277,7 @@ func (p *parser) unary() (node, error) {
 }
 
 // group reads a parenthesised filter after its "(".
-func (p *parser) group() (node, error) {
+func (p *parser) group() (filter, error) {
 	x, err := p.or()
 	if err == nil && !p.peek(')') {
 		err = errBadFilter
@@ -297,58 +285,41 @@ func (p *parser) group() (node, error) {
 	return x, err
 }
 
-func (p *parser) attrExp() (node, error) {
+func (p *parser) attrExp() (filter, error) {
 	path := p.word()
 	if path == "" {
-		return nil, errBadFilter
+		return filter{}, errBadFilter
 	}
 	if p.i < len(p.s) && p.s[p.i] == '[' {
-		if p.inValue {
-			return nil, errBadFilter
-		}
-		p.i++
-		attr, sub, ok := p.attrPath(path)
-		if !ok || sub != "" {
-			return nil, errBadFilter
-		}
-		p.inValue = true
-		f, err := p.or()
-		p.inValue = false
-		if err != nil || !p.peek(']') {
-			return nil, errBadFilter
-		}
-		return &valueNode{attr: attr, f: f}, nil
+		return p.valuePath(path)
 	}
 	attr, sub, ok := p.attrPath(path)
 	if !ok {
-		return nil, errBadFilter
+		return filter{}, errBadFilter
 	}
 	op := strings.ToLower(p.word())
 	n := &cmpNode{attr: attr, sub: sub, op: op}
 	switch op {
 	case "pr":
-		return n, nil
+		return filter{n}, nil
 	case "eq", "ne", "co", "sw", "ew", "gt", "ge", "lt", "le":
 	default:
-		return nil, errBadFilter
+		return filter{}, errBadFilter
 	}
 	v, err := p.value()
 	if err != nil {
-		return nil, err
+		return filter{}, err
 	}
-	if _, str := v.(string); !str && op != "eq" && op != "ne" {
-		// only strings (and dates) have substrings and order here
-		if _, num := v.(float64); !num {
-			return nil, errBadFilter
-		}
+	if !validComparisonValue(op, v) {
+		return filter{}, errBadFilter
 	}
 	n.val = v
-	return n, nil
+	return filter{n}, nil
 }
 
 // attrPath splits [URN ":"] attr ["." sub], lowered; the URN must be
 // the parser's schema.
-func (p *parser) attrPath(s string) (attr, sub string, ok bool) {
+func (p *parser) attrPath(s string) (string, string, bool) {
 	s = strings.ToLower(s)
 	if i := strings.LastIndexByte(s, ':'); i >= 0 {
 		if s[:i] != p.schema {
@@ -357,7 +328,7 @@ func (p *parser) attrPath(s string) (attr, sub string, ok bool) {
 		}
 		s = s[i+1:]
 	}
-	attr, sub, _ = strings.Cut(s, ".")
+	attr, sub, _ := strings.Cut(s, ".")
 	return attr, sub, attr != "" && !strings.Contains(sub, ".")
 }
 
@@ -365,20 +336,7 @@ func (p *parser) attrPath(s string) (attr, sub string, ok bool) {
 func (p *parser) value() (any, error) {
 	p.skip()
 	if p.i < len(p.s) && p.s[p.i] == '"' {
-		for j := p.i + 1; j < len(p.s); j++ {
-			switch p.s[j] {
-			case '\\':
-				j++
-			case '"':
-				var v string
-				if json.Unmarshal([]byte(p.s[p.i:j+1]), &v) != nil {
-					return nil, errBadFilter
-				}
-				p.i = j + 1
-				return v, nil
-			}
-		}
-		return nil, errBadFilter
+		return p.quotedValue()
 	}
 	switch w := p.word(); w {
 	case "true":
@@ -386,7 +344,7 @@ func (p *parser) value() (any, error) {
 	case "false":
 		return false, nil
 	case "null":
-		return nil, nil
+		return nullValue{}, nil
 	default:
 		f, err := strconv.ParseFloat(w, 64)
 		if err != nil || !json.Valid([]byte(w)) {
@@ -398,28 +356,26 @@ func (p *parser) value() (any, error) {
 
 // eqOf reports the attribute equality n is: attr eq "value" on a
 // top-level attribute.
-func eqOf(n node) (attr, val string, ok bool) {
-	c, ok := n.(*cmpNode)
+func eqOf(n filter) (string, string, bool) {
+	c, ok := n.node.(*cmpNode)
 	if !ok || c.op != "eq" || c.sub != "" {
 		return "", "", false
 	}
-	val, ok = c.val.(string)
+	val, ok := c.val.(string)
 	return c.attr, val, ok
 }
 
 // hint picks, from the top-level conjuncts of n, an equality on an
 // attribute in indexed: what a Directory can select by. exactly is
 // whether n is that equality alone.
-func hint(n node, indexed ...string) (attr, val string, exactly bool) {
+func hint(n filter, indexed ...string) (string, string, bool) {
 	if a, v, ok := eqOf(n); ok {
-		for _, x := range indexed {
-			if a == x {
-				return a, v, true
-			}
+		if slices.Contains(indexed, a) {
+			return a, v, true
 		}
 		return "", "", false
 	}
-	if and, ok := n.(andNode); ok {
+	if and, ok := n.node.(andNode); ok {
 		if a, v, _ := hint(and.l, indexed...); a != "" {
 			return a, v, false
 		}
@@ -430,8 +386,8 @@ func hint(n node, indexed ...string) (attr, val string, exactly bool) {
 }
 
 // uses reports whether n reads attribute attr.
-func uses(n node, attr string) bool {
-	switch n := n.(type) {
+func uses(n filter, attr string) bool {
+	switch n := n.node.(type) {
 	case andNode:
 		return uses(n.l, attr) || uses(n.r, attr)
 	case orNode:
@@ -445,3 +401,62 @@ func uses(n node, attr string) bool {
 	}
 	return false
 }
+
+func compareTime(x time.Time, op string, want any) bool {
+	w, ok := want.(string)
+	if !ok {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, w)
+	if err != nil || x.IsZero() {
+		return false
+	}
+	return order(x.Compare(t), op)
+}
+
+func (p *parser) valuePath(path string) (filter, error) {
+	if p.inValue {
+		return filter{}, errBadFilter
+	}
+	p.i++
+	attr, sub, ok := p.attrPath(path)
+	if !ok || sub != "" {
+		return filter{}, errBadFilter
+	}
+	p.inValue = true
+	f, err := p.or()
+	p.inValue = false
+	if err != nil || !p.peek(']') {
+		return filter{}, errBadFilter
+	}
+	return filter{&valueNode{attr: attr, f: f}}, nil
+}
+
+func validComparisonValue(op string, v any) bool {
+	switch v.(type) {
+	case string, float64:
+		return true
+	default:
+		return op == "eq" || op == "ne"
+	}
+}
+
+func (p *parser) quotedValue() (string, error) {
+	for j := p.i + 1; j < len(p.s); j++ {
+		switch p.s[j] {
+		case '\\':
+			j++
+		case '"':
+			var v string
+			if json.Unmarshal([]byte(p.s[p.i:j+1]), &v) != nil {
+				return "", errBadFilter
+			}
+			p.i = j + 1
+			return v, nil
+		}
+	}
+	return "", errBadFilter
+}
+
+// nullValue represents a valid JSON null comparison operand.
+type nullValue struct{}

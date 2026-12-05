@@ -60,26 +60,12 @@ func New(cfg Config, bindPassword string, options Options) (*Dir, error) {
 		return nil, fmt.Errorf("%w: plaintext requires an endpoint policy", ErrConfig)
 	}
 
-	if cfg.Groups != GroupsMemberOf && cfg.GroupBase != "" {
-		base, err := goldap.ParseDN(cfg.GroupBase)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid group base: %w", ErrConfig, err)
-		}
-		if len(base.RDNs) == 0 {
-			return nil, fmt.Errorf("%w: empty group base", ErrConfig)
-		}
+	if groupErr := validateGroupBase(cfg); groupErr != nil {
+		return nil, groupErr
 	}
-	serverName := cfg.ServerName
-	if serverName == "" {
-		serverName = endpoint.Host
-	}
-	tc := &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12, Time: options.Now}
-	if cfg.CAPEM != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(cfg.CAPEM)) {
-			return nil, fmt.Errorf("%w: CA PEM has no certificate", ErrConfig)
-		}
-		tc.RootCAs = pool
+	tc, err := endpointTLS(cfg, endpoint, options)
+	if err != nil {
+		return nil, err
 	}
 	return &Dir{cfg: cfg, options: options, endpoint: endpoint, tls: tc,
 		slots: make(chan struct{}, options.MaxConns), password: bindPassword}, nil
@@ -117,30 +103,12 @@ func (d *Dir) connect(ctx context.Context) (*Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, unavailable(err)
 	}
-	if validate := d.options.ValidateEndpoint; validate != nil {
-		policyErr := validate(ctx, d.endpoint)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, unavailable(ctxErr)
-		}
-		if policyErr != nil {
-			if isContextError(policyErr) {
-				return nil, unavailable(policyErr)
-			}
-			return nil, fmt.Errorf("%w: endpoint policy: %w", ErrConfig, policyErr)
-		}
+	if err := d.checkEndpointPolicy(ctx); err != nil {
+		return nil, err
 	}
-	raw, err := d.options.DialContext(ctx, "tcp", d.endpoint.Address)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		err = ctxErr
-	}
+	raw, err := d.dial(ctx)
 	if err != nil {
-		if raw != nil {
-			_ = raw.Close()
-		}
-		return nil, unavailable(err)
-	}
-	if raw == nil {
-		return nil, unavailable(errNilConnection)
+		return nil, err
 	}
 	var state tls.ConnectionState
 	stream := raw
@@ -347,9 +315,74 @@ func (c *Conn) search(ctx context.Context, base string, scope, limit int, filter
 		req.EnforceSizeLimit = true
 		out, searchErr := lc.Search(req)
 		res = out
-		return searchErr
+		if searchErr != nil {
+			return fmt.Errorf("LDAP search: %w", searchErr)
+		}
+		return nil
 	})
 	// Search returns continuation references separately from local entries.
 	// Only the final LDAP result controls whether the search succeeded.
 	return res, classifyRequest(err)
+}
+
+func validateGroupBase(cfg Config) error {
+	if cfg.Groups != GroupsMemberOf && cfg.GroupBase != "" {
+		base, err := goldap.ParseDN(cfg.GroupBase)
+		if err != nil {
+			return fmt.Errorf("%w: invalid group base: %w", ErrConfig, err)
+		}
+		if len(base.RDNs) == 0 {
+			return fmt.Errorf("%w: empty group base", ErrConfig)
+		}
+	}
+	return nil
+}
+
+func endpointTLS(cfg Config, endpoint Endpoint, options Options) (*tls.Config, error) {
+	serverName := cfg.ServerName
+	if serverName == "" {
+		serverName = endpoint.Host
+	}
+	tc := &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12, Time: options.Now}
+	if cfg.CAPEM != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(cfg.CAPEM)) {
+			return nil, fmt.Errorf("%w: CA PEM has no certificate", ErrConfig)
+		}
+		tc.RootCAs = pool
+	}
+	return tc, nil
+}
+
+func (d *Dir) checkEndpointPolicy(ctx context.Context) error {
+	if validate := d.options.ValidateEndpoint; validate != nil {
+		policyErr := validate(ctx, d.endpoint)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return unavailable(ctxErr)
+		}
+		if policyErr != nil {
+			if isContextError(policyErr) {
+				return unavailable(policyErr)
+			}
+			return fmt.Errorf("%w: endpoint policy: %w", ErrConfig, policyErr)
+		}
+	}
+	return nil
+}
+
+func (d *Dir) dial(ctx context.Context) (net.Conn, error) {
+	raw, err := d.options.DialContext(ctx, "tcp", d.endpoint.Address)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	if err != nil {
+		if raw != nil {
+			_ = raw.Close()
+		}
+		return nil, unavailable(err)
+	}
+	if raw == nil {
+		return nil, unavailable(errNilConnection)
+	}
+	return raw, nil
 }

@@ -23,67 +23,20 @@ import (
 // the token times stable.
 func Example() {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	var nonce string
+	srv, err := exampleProvider(now, &nonce)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key},
-		(&jose.SignerOptions{}).WithHeader("kid", "k1"))
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-
-	var issuer, nonce string
-	mux := http.NewServeMux()
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"issuer": issuer, "authorization_endpoint": issuer + "/auth", "token_endpoint": issuer + "/token",
-			"jwks_uri": issuer + "/jwks", "userinfo_endpoint": issuer + "/userinfo",
-			"id_token_signing_alg_values_supported": []string{"ES256"},
-		})
-	})
-	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-			{Key: &key.PublicKey, KeyID: "k1", Algorithm: "ES256", Use: "sig"},
-		}})
-	})
-	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
-		if r.FormValue("code") != "good-code" {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
-			return
-		}
-		claims, _ := json.Marshal(map[string]any{
-			"iss": issuer, "sub": "user-1", "aud": "web-client", "nonce": nonce,
-			"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
-		})
-		sig, err := signer.Sign(claims)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		idToken, _ := sig.CompactSerialize()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": "access", "token_type": "Bearer", "id_token": idToken, "expires_in": 600,
-		})
-	})
-	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"sub": "user-1", "email": "user@example.com"})
-	})
-	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
-	issuer = srv.URL
-
 	ctx := context.Background()
 	client := oidc.New(oidc.Options{Transport: srv.Client().Transport, Now: func() time.Time { return now }})
 	cfg := oidc.Config{
-		Issuer:      issuer,
+		Issuer:      srv.URL,
 		ClientID:    "web-client",
 		RedirectURL: "https://app.example/callback",
-		Scopes:      []string{"profile", "email"},
+		Scopes:      []string{"profile", claimEmail},
 	}
 
 	// Start: build the authorization URL and save the request.
@@ -118,9 +71,63 @@ func Example() {
 		fmt.Println(err)
 		return
 	}
-	fmt.Println(info["email"])
+	fmt.Println(info[claimEmail])
 	// Output:
 	// /auth S256 openid profile email
 	// user-1
 	// user@example.com
+}
+
+func exampleProvider(now time.Time, nonce *string) (*httptest.Server, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate example signing key: %w", err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key},
+		(&jose.SignerOptions{}).WithHeader("kid", "k1"))
+	if err != nil {
+		return nil, fmt.Errorf("create example signer: %w", err)
+	}
+
+	var issuer string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer": issuer, "authorization_endpoint": issuer + "/auth", "token_endpoint": issuer + "/token",
+			"jwks_uri": issuer + "/jwks", "userinfo_endpoint": issuer + "/userinfo",
+			"id_token_signing_alg_values_supported": []string{"ES256"},
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+			{Key: &key.PublicKey, KeyID: "k1", Algorithm: "ES256", Use: "sig"},
+		}})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("code") != "good-code" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		claims, _ := json.Marshal(map[string]any{
+			claimIssuer: issuer, "sub": "user-1", "aud": "web-client", claimNonce: *nonce,
+			claimIssuedAt: now.Unix(), "exp": now.Add(time.Hour).Unix(),
+		})
+		sig, err := signer.Sign(claims)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		idToken, _ := sig.CompactSerialize()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "access", "token_type": "Bearer", "id_token": idToken, "expires_in": 600,
+		})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sub": "user-1", claimEmail: "user@example.com"})
+	})
+	srv := httptest.NewTLSServer(mux)
+	issuer = srv.URL
+	return srv, nil
 }

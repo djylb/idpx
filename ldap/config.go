@@ -105,49 +105,12 @@ func (c Config) Effective() Config {
 	if c.Groups == "" {
 		c.Groups = GroupsMemberOf
 	}
-	switch c.Schema {
-	case SchemaAD:
-		if c.UserFilter == "" {
-			c.UserFilter = "(&(objectCategory=person)(objectClass=user))"
-		}
-		if c.LoginAttr == "" {
-			c.LoginAttr = "sAMAccountName"
-		}
-		if c.IDAttr == "" {
-			c.IDAttr = "objectGUID"
-		}
-		if c.ActiveFilter == "" {
-			c.ActiveFilter = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
-		}
-	case SchemaOpenLDAP:
-		if c.UserFilter == "" {
-			c.UserFilter = "(objectClass=inetOrgPerson)"
-		}
-		if c.LoginAttr == "" {
-			c.LoginAttr = "uid"
-		}
-		if c.IDAttr == "" {
-			c.IDAttr = "entryUUID"
-		}
-	case SchemaCustom:
-		// A custom schema supplies the attributes and filter explicitly.
-	}
+	c = c.withSchemaDefaults()
 	c.BinaryID = c.BinaryID || strings.EqualFold(c.IDAttr, "objectGUID")
 	if c.EmailAttr == "" {
 		c.EmailAttr = "mail"
 	}
-	if c.GroupFilter == "" {
-		c.GroupFilter = "(objectClass=groupOfNames)"
-		if c.Schema == SchemaAD {
-			c.GroupFilter = "(objectClass=group)"
-		}
-	}
-	if c.ChangeAttr == "" {
-		c.ChangeAttr = "modifyTimestamp"
-		if c.Schema == SchemaAD {
-			c.ChangeAttr = "whenChanged"
-		}
-	}
+	c = c.withGroupAndChangeDefaults()
 	if c.PageSize == 0 {
 		c.PageSize = 500
 	}
@@ -162,18 +125,8 @@ func (c Config) validate() error {
 	default:
 		return fmt.Errorf("%w: unknown schema %q", ErrConfig, c.Schema)
 	}
-	switch c.Groups {
-	case GroupsMemberOf:
-	case GroupsNested:
-		if c.Schema == SchemaOpenLDAP {
-			return fmt.Errorf("%w: nested group lookup requires the AD matching rule", ErrConfig)
-		}
-	case GroupsSearch:
-		if c.GroupBase == "" {
-			return fmt.Errorf("%w: group search requires a group base", ErrConfig)
-		}
-	default:
-		return fmt.Errorf("%w: unknown group mode %q", ErrConfig, c.Groups)
+	if err := c.validateGroups(); err != nil {
+		return err
 	}
 	if c.UserBase == "" {
 		return fmt.Errorf("%w: user base is required", ErrConfig)
@@ -186,46 +139,18 @@ func (c Config) validate() error {
 			return fmt.Errorf("%w: invalid attribute description %q", ErrConfig, attr)
 		}
 	}
-	if c.UserFilter == "" {
-		return fmt.Errorf("%w: user filter is required", ErrConfig)
-	}
-	for _, filter := range []string{c.UserFilter, c.GroupFilter, c.ActiveFilter} {
-		if filter == "" {
-			continue
-		}
-		if _, err := goldap.CompileFilter(paren(filter)); err != nil {
-			return fmt.Errorf("%w: invalid search filter: %w", ErrConfig, err)
-		}
-	}
-	return nil
+	return c.validateFilters()
 }
 
 func (c Config) endpoint() (Endpoint, error) {
 	u, err := url.Parse(c.URL)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
-		u.ForceQuery || u.RawQuery != "" || strings.Contains(c.URL, "#") || u.Path != "" && u.Path != "/" {
+	if err != nil || !isLDAPOrigin(u, c.URL) {
 		return Endpoint{}, fmt.Errorf("%w: URL must be an LDAP server origin", ErrConfig)
 	}
 
-	port, mode := u.Port(), TransportStartTLS
-	switch u.Scheme {
-	case "ldap":
-		if port == "" {
-			port = "389"
-		}
-		if c.Plaintext {
-			mode = TransportPlaintext
-		}
-	case "ldaps":
-		if c.Plaintext {
-			return Endpoint{}, fmt.Errorf("%w: plaintext requires an ldap:// URL", ErrConfig)
-		}
-		if port == "" {
-			port = "636"
-		}
-		mode = TransportLDAPS
-	default:
-		return Endpoint{}, fmt.Errorf("%w: URL scheme must be ldap or ldaps", ErrConfig)
+	port, mode, err := c.endpointTransport(u)
+	if err != nil {
+		return Endpoint{}, err
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || n == 0 {
@@ -267,3 +192,116 @@ var (
 	ErrCredentials      = errors.New("ldap: invalid credentials")
 	ErrProviderResponse = errors.New("ldap: invalid directory response")
 )
+
+func (c Config) withSchemaDefaults() Config {
+	switch c.Schema {
+	case SchemaAD:
+		c = c.withADDefaults()
+	case SchemaOpenLDAP:
+		if c.UserFilter == "" {
+			c.UserFilter = "(objectClass=inetOrgPerson)"
+		}
+		if c.LoginAttr == "" {
+			c.LoginAttr = "uid"
+		}
+		if c.IDAttr == "" {
+			c.IDAttr = "entryUUID"
+		}
+	case SchemaCustom:
+		// A custom schema supplies the attributes and filter explicitly.
+	}
+	return c
+}
+
+func (c Config) withGroupAndChangeDefaults() Config {
+	if c.GroupFilter == "" {
+		c.GroupFilter = "(objectClass=groupOfNames)"
+		if c.Schema == SchemaAD {
+			c.GroupFilter = "(objectClass=group)"
+		}
+	}
+	if c.ChangeAttr == "" {
+		c.ChangeAttr = "modifyTimestamp"
+		if c.Schema == SchemaAD {
+			c.ChangeAttr = "whenChanged"
+		}
+	}
+	return c
+}
+
+func (c Config) validateGroups() error {
+	switch c.Groups {
+	case GroupsMemberOf:
+	case GroupsNested:
+		if c.Schema == SchemaOpenLDAP {
+			return fmt.Errorf("%w: nested group lookup requires the AD matching rule", ErrConfig)
+		}
+	case GroupsSearch:
+		if c.GroupBase == "" {
+			return fmt.Errorf("%w: group search requires a group base", ErrConfig)
+		}
+	default:
+		return fmt.Errorf("%w: unknown group mode %q", ErrConfig, c.Groups)
+	}
+	return nil
+}
+
+func (c Config) endpointTransport(u *url.URL) (string, Transport, error) {
+	port, mode := u.Port(), TransportStartTLS
+	switch u.Scheme {
+	case "ldap":
+		if port == "" {
+			port = "389"
+		}
+		if c.Plaintext {
+			mode = TransportPlaintext
+		}
+	case "ldaps":
+		if c.Plaintext {
+			return "", "", fmt.Errorf("%w: plaintext requires an ldap:// URL", ErrConfig)
+		}
+		if port == "" {
+			port = "636"
+		}
+		mode = TransportLDAPS
+	default:
+		return "", "", fmt.Errorf("%w: URL scheme must be ldap or ldaps", ErrConfig)
+	}
+	return port, mode, nil
+}
+
+func (c Config) validateFilters() error {
+	if c.UserFilter == "" {
+		return fmt.Errorf("%w: user filter is required", ErrConfig)
+	}
+	for _, filter := range []string{c.UserFilter, c.GroupFilter, c.ActiveFilter} {
+		if filter == "" {
+			continue
+		}
+		if _, err := goldap.CompileFilter(paren(filter)); err != nil {
+			return fmt.Errorf("%w: invalid search filter: %w", ErrConfig, err)
+		}
+	}
+	return nil
+}
+
+func isLDAPOrigin(u *url.URL, raw string) bool {
+	return u.Hostname() != "" && u.User == nil && u.Opaque == "" &&
+		!u.ForceQuery && u.RawQuery == "" && !strings.Contains(raw, "#") && (u.Path == "" || u.Path == "/")
+}
+
+func (c Config) withADDefaults() Config {
+	if c.UserFilter == "" {
+		c.UserFilter = "(&(objectCategory=person)(objectClass=user))"
+	}
+	if c.LoginAttr == "" {
+		c.LoginAttr = "sAMAccountName"
+	}
+	if c.IDAttr == "" {
+		c.IDAttr = "objectGUID"
+	}
+	if c.ActiveFilter == "" {
+		c.ActiveFilter = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
+	}
+	return c
+}

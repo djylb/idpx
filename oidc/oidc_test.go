@@ -1,4 +1,4 @@
-package oidc
+package oidc_test
 
 import (
 	"encoding/base64"
@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/idpx/oidc"
 	"github.com/djylb/idpx/oidc/oidctest"
 )
 
@@ -37,7 +38,7 @@ func (is *issuer) sign(t *testing.T) string {
 	return s
 }
 
-func setup(t *testing.T) (*issuer, *Client, *clock, Config) {
+func setup(t *testing.T) (*issuer, *oidc.Client, *clock, oidc.Config) {
 	t.Helper()
 	x, err := oidctest.New(testIssuerURL)
 	if err != nil {
@@ -45,58 +46,55 @@ func setup(t *testing.T) (*issuer, *Client, *clock, Config) {
 	}
 	is := &issuer{Provider: x}
 	ck := &clock{t: time.Unix(1_800_000_000, 0)}
-	c := New(Options{Transport: is, Now: ck.now})
-	cfg := Config{Issuer: testIssuerURL, ClientID: "test-client", Scopes: []string{"openid"}, ClockSkew: 60 * time.Second, RedirectURL: "https://client.example/callback"}
+	c := oidc.New(oidc.Options{Transport: is, Now: ck.now})
+	cfg := oidc.Config{Issuer: testIssuerURL, ClientID: testClient, Scopes: []string{"openid"}, ClockSkew: 60 * time.Second, RedirectURL: "https://client.example/callback"}
 	return is, c, ck, cfg
 }
 
 func (is *issuer) base(now time.Time) map[string]any {
-	return map[string]any{"iss": testIssuerURL, "aud": "test-client", "sub": "u1", "nonce": "n1",
-		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "groups": []string{"g"}}
+	return map[string]any{claimIssuer: testIssuerURL, claimAudience: testClient, claimSubject: "u1", claimNonce: "n1",
+		claimIssuedAt: now.Unix(), "exp": now.Add(5 * time.Minute).Unix(), "groups": []string{"g"}}
 }
 
 const testVerifier = "verifier-0123456789-0123456789-0123456789-abcd"
 
-var testAuthRequest = AuthRequest{State: "st", Nonce: "n1", Verifier: testVerifier}
+func testAuthRequest() oidc.AuthRequest {
+	return oidc.AuthRequest{State: "st", Nonce: "n1", Verifier: testVerifier}
+}
 
 func TestExchangeAndVerify(t *testing.T) {
+	t.Parallel()
 	is, c, ck, cfg := setup(t)
 	ctx := t.Context()
-	u, err := c.AuthURL(ctx, cfg, testAuthRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q, _ := url.Parse(u)
-	if q.Query().Get("code_challenge_method") != "S256" || q.Query().Get("nonce") != "n1" || q.Query().Get("state") != "st" {
-		t.Fatalf("auth url %s", u)
-	}
+	assertAuthorizationURL(t, c, cfg)
 	is.SetClaims(is.base(ck.now()))
-	tok, err := c.Exchange(ctx, cfg, "good-code", testAuthRequest)
+	tok, err := c.Exchange(ctx, cfg, "good-code", testAuthRequest())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tok.Claims["sub"] != "u1" || !tok.Expiry.Equal(ck.now().Add(10*time.Minute)) || is.Verifier() != testVerifier {
+	if tok.Claims[claimSubject] != "u1" || !tok.Expiry.Equal(ck.now().Add(10*time.Minute)) || is.Verifier() != testVerifier {
 		t.Fatalf("claims %v expiry %v verifier %q", tok.Claims, tok.Expiry, is.Verifier())
 	}
-	if _, err := c.Exchange(ctx, cfg, "bad-code", testAuthRequest); err == nil || strings.Contains(err.Error(), ErrUnavailable.Error()) {
+	if _, err := c.Exchange(ctx, cfg, "bad-code", testAuthRequest()); err == nil || strings.Contains(err.Error(), oidc.ErrUnavailable.Error()) {
 		t.Fatalf("refused code is not unavailability: %v", err)
 	}
-	if _, err := c.Exchange(ctx, cfg, "good-code", AuthRequest{State: "st", Nonce: "other", Verifier: testVerifier}); err == nil {
+	if _, err := c.Exchange(ctx, cfg, "good-code", oidc.AuthRequest{State: "st", Nonce: otherValue, Verifier: testVerifier}); err == nil {
 		t.Fatal("nonce mismatch accepted")
 	}
 }
 
 func TestVerifyFailures(t *testing.T) {
+	t.Parallel()
 	is, c, ck, cfg := setup(t)
 	ctx := t.Context()
 	now := ck.now()
 	cases := map[string]func(m map[string]any){
-		"iss":           func(m map[string]any) { m["iss"] = "https://evil" },
-		"aud":           func(m map[string]any) { m["aud"] = "other" },
-		"multi aud":     func(m map[string]any) { m["aud"] = []string{"test-client", "other"} },
-		"multi aud azp": func(m map[string]any) { m["aud"] = []string{"test-client", "other"}; m["azp"] = "other" },
+		claimIssuer:     func(m map[string]any) { m[claimIssuer] = "https://evil" },
+		claimAudience:   func(m map[string]any) { m[claimAudience] = otherValue },
+		"multi aud":     func(m map[string]any) { m[claimAudience] = []string{testClient, otherValue} },
+		"multi aud azp": func(m map[string]any) { m[claimAudience] = []string{testClient, otherValue}; m["azp"] = otherValue },
 		"expired":       func(m map[string]any) { m["exp"] = now.Add(-2 * time.Minute).Unix() },
-		"future iat":    func(m map[string]any) { m["iat"] = now.Add(5 * time.Minute).Unix() },
+		"future iat":    func(m map[string]any) { m[claimIssuedAt] = now.Add(5 * time.Minute).Unix() },
 	}
 	for name, mut := range cases {
 		m := is.base(now)
@@ -115,7 +113,7 @@ func TestVerifyFailures(t *testing.T) {
 	}
 	// several audiences with azp = client: accepted
 	m = is.base(now)
-	m["aud"], m["azp"] = []string{"test-client", "other"}, "test-client"
+	m[claimAudience], m["azp"] = []string{testClient, otherValue}, testClient
 	is.SetClaims(m)
 	if _, err := c.VerifyIDToken(ctx, cfg, is.sign(t), "n1"); err != nil {
 		t.Fatalf("azp: %v", err)
@@ -148,6 +146,7 @@ func b64(s string) string {
 
 // An unknown kid refetches the JWKS at most once per RefreshGap.
 func TestUnknownKidRateLimited(t *testing.T) {
+	t.Parallel()
 	is, c, ck, cfg := setup(t)
 	ctx := t.Context()
 	is.SetClaims(is.base(ck.now()))
@@ -163,7 +162,7 @@ func TestUnknownKidRateLimited(t *testing.T) {
 	if is.JWKSRequests() != n {
 		t.Fatalf("refetched within the gap: %d → %d", n, is.JWKSRequests())
 	}
-	ck.add(DefaultRefreshGap)
+	ck.add(oidc.DefaultRefreshGap)
 	if _, err := c.VerifyIDToken(ctx, cfg, tok, "n1"); err != nil {
 		t.Fatalf("after the gap the rotated key is fetched: %v", err)
 	}
@@ -180,6 +179,7 @@ func TestUnknownKidRateLimited(t *testing.T) {
 }
 
 func TestHTTPSOnly(t *testing.T) {
+	t.Parallel()
 	_, c, _, cfg := setup(t)
 	cfg.Issuer = "http://idp.example"
 	if _, err := c.Discover(t.Context(), cfg); err == nil {
@@ -190,8 +190,9 @@ func TestHTTPSOnly(t *testing.T) {
 func stdB64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
 func TestGenerateAuthorizationValues(t *testing.T) {
+	t.Parallel()
 	values := make(map[string]bool)
-	for _, generate := range []func() string{GenerateState, GenerateNonce, GenerateVerifier} {
+	for _, generate := range []func() string{oidc.GenerateState, oidc.GenerateNonce, oidc.GenerateVerifier} {
 		for range 2 {
 			value := generate()
 			raw, err := base64.RawURLEncoding.DecodeString(value)
@@ -200,5 +201,34 @@ func TestGenerateAuthorizationValues(t *testing.T) {
 			}
 			values[value] = true
 		}
+	}
+}
+
+const (
+	claimSubject  = "sub"
+	claimAudience = "aud"
+	otherValue    = "other"
+	pkceS256      = "S256"
+	tokenPath     = "/token"
+	testClient    = "test-client"
+)
+
+const (
+	claimEmail    = "email"
+	claimNonce    = "nonce"
+	claimIssuedAt = "iat"
+	claimIssuer   = "iss"
+)
+
+func assertAuthorizationURL(t *testing.T, c *oidc.Client, cfg oidc.Config) {
+	t.Helper()
+	ctx := t.Context()
+	u, err := c.AuthURL(ctx, cfg, testAuthRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, _ := url.Parse(u)
+	if q.Query().Get("code_challenge_method") != pkceS256 || q.Query().Get(claimNonce) != "n1" || q.Query().Get("state") != "st" {
+		t.Fatalf("auth url %s", u)
 	}
 }

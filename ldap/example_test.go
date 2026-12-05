@@ -18,7 +18,7 @@ func Example() {
 	fake := ldaptest.New(
 		ldaptest.Entry{DN: "cn=lookup,dc=example", Password: "service-secret"},
 		ldaptest.Entry{DN: userDN, Password: "alice-secret", Attrs: map[string][]string{
-			"objectClass": {"inetOrgPerson"}, "uid": {"alice"}, "entryUUID": {"7d1c"}, "mail": {"alice@example.com"},
+			objectClassAttr: {"inetOrgPerson"}, "uid": {"alice"}, "entryUUID": {"7d1c"}, "mail": {"alice@example.com"},
 		}},
 	)
 	dir, err := ldap.New(ldap.Config{

@@ -1,4 +1,4 @@
-package ldap
+package ldap_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"slices"
@@ -16,6 +17,7 @@ import (
 
 	ber "github.com/go-asn1-ber/asn1-ber"
 
+	"github.com/djylb/idpx/ldap"
 	"github.com/djylb/idpx/ldap/ldaptest"
 )
 
@@ -28,42 +30,42 @@ const (
 
 func user(login, stamp string, groups ...string) ldaptest.Entry {
 	attrs := map[string][]string{
-		"objectClass": {"inetOrgPerson"}, "uid": {login}, "entryUUID": {"uuid-" + login},
+		objectClassAttr: {"inetOrgPerson"}, "uid": {login}, "entryUUID": {"uuid-" + login},
 		"mail": {login + "@example.invalid"}, "modifyTimestamp": {stamp},
 	}
 	if len(groups) != 0 {
 		attrs["memberOf"] = groups
 	}
-	return ldaptest.Entry{DN: "uid=" + login + "," + usersBase, Attrs: attrs, Password: "user-secret"}
+	return ldaptest.Entry{DN: "uid=" + login + "," + usersBase, Attrs: attrs, Password: userSecret}
 }
 
 func group(dn string, members ...string) ldaptest.Entry {
 	return ldaptest.Entry{DN: dn, Attrs: map[string][]string{
-		"objectClass": {"groupOfNames"},
-		"member":      members,
+		objectClassAttr: {"groupOfNames"},
+		"member":        members,
 	}}
 }
 
-func allowEndpoint(context.Context, Endpoint) error { return nil }
+func allowEndpoint(context.Context, ldap.Endpoint) error { return nil }
 
-func fixtureConfig() Config {
-	return Config{
-		URL: "ldap://directory.example.invalid", Plaintext: true, Schema: SchemaOpenLDAP,
+func fixtureConfig() ldap.Config {
+	return ldap.Config{
+		URL: "ldap://directory.example.invalid", Plaintext: true, Schema: ldap.SchemaOpenLDAP,
 		BindDN: serviceDN, UserBase: usersBase, ActiveFilter: "(!(employeeType=disabled))", PageSize: 2,
 	}
 }
 
-func adFixtureConfig(cfg Config) Config {
+func adFixtureConfig(cfg ldap.Config) ldap.Config {
 	cfg = cfg.Effective()
-	cfg.Schema = SchemaAD
+	cfg.Schema = ldap.SchemaAD
 	cfg.GroupFilter = ""
 	return cfg
 }
 
-func openFixture(t *testing.T, cfg Config, directory *ldaptest.Server) *Conn {
+func openFixture(t *testing.T, cfg ldap.Config, directory *ldaptest.Server) *ldap.Conn {
 	t.Helper()
 	t.Cleanup(directory.Wait)
-	d, err := New(cfg, "service-secret", Options{DialContext: directory.Dial, ValidateEndpoint: allowEndpoint})
+	d, err := ldap.New(cfg, serviceSecret, ldap.Options{DialContext: directory.Dial, ValidateEndpoint: allowEndpoint})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +74,7 @@ func openFixture(t *testing.T, cfg Config, directory *ldaptest.Server) *Conn {
 
 // connectService opens a session on d and binds the service account; the
 // session is closed when the test ends.
-func connectService(t *testing.T, d *Dir) *Conn {
+func connectService(t *testing.T, d *ldap.Dir) *ldap.Conn {
 	t.Helper()
 	c, err := d.Connect(t.Context())
 	if err != nil {
@@ -86,54 +88,31 @@ func connectService(t *testing.T, d *Dir) *Conn {
 }
 
 func TestBindAndLookup(t *testing.T) {
-	for _, mode := range []GroupMode{GroupsMemberOf, GroupsNested, GroupsSearch} {
+	t.Parallel()
+	for _, mode := range []ldap.GroupMode{ldap.GroupsMemberOf, ldap.GroupsNested, ldap.GroupsSearch} {
 		t.Run(string(mode), func(t *testing.T) {
-			ctx := t.Context()
+			t.Parallel()
 			alice := user("alice", "20261101000000Z", "CN=ENGINEERING,OU=GROUPS,DC=EXAMPLE")
 			bob := user("bob", "20261101000000Z")
 			bob.Attrs["employeeType"] = []string{"disabled"}
-			f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice, bob, group(teamDN, alice.DN))
+			f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, alice, bob, group(teamDN, alice.DN))
 			cfg := fixtureConfig()
 			cfg.Groups, cfg.GroupBase = mode, groupBase
-			if mode == GroupsNested {
+			if mode == ldap.GroupsNested {
 				cfg = adFixtureConfig(cfg)
 			}
 			c := openFixture(t, cfg, f)
 			if f.Binds(serviceDN) != 1 {
 				t.Fatal("service bind did not reach the directory")
 			}
-			got, ok, err := c.FindLogin(ctx, "alice", []string{teamDN})
-			if err != nil || !ok {
-				t.Fatalf("lookup got %v, %v, %v", got, ok, err)
-			}
-			if got.DN != alice.DN || got.Subject != "uuid-alice" || got.Login != "alice" ||
-				got.Email != "alice@example.invalid" || !got.Active || !slices.Equal(got.Groups, []string{teamDN}) {
-				t.Fatalf("user %+v", got)
-			}
-			got, ok, err = c.FindSubject(ctx, "uuid-bob", []string{teamDN})
-			if err != nil || !ok || got.Active || len(got.Groups) != 0 {
-				t.Fatalf("inactive user got %v, %v, %v", got, ok, err)
-			}
-			if err := c.BindUser(ctx, alice.DN, "user-secret"); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.BindUser(ctx, alice.DN, "bad"); !errors.Is(err, ErrCredentials) {
-				t.Fatalf("bad password: %v", err)
-			}
-			binds := f.Binds(alice.DN)
-			for _, pair := range [][2]string{{alice.DN, ""}, {"", "user-secret"}, {" ", "user-secret"}} {
-				if err := c.BindUser(ctx, pair[0], pair[1]); !errors.Is(err, ErrCredentials) {
-					t.Fatalf("empty credentials: %v", err)
-				}
-			}
-			if f.Binds(alice.DN) != binds || f.Binds("") != 0 || f.Binds(" ") != 0 {
-				t.Fatal("empty credentials reached a bind")
-			}
+			assertUserLookups(t, c, alice.DN)
+			assertUserBinds(t, c, f, alice.DN)
 		})
 	}
 }
 
 func TestLookupEscapingAndUniqueness(t *testing.T) {
+	t.Parallel()
 	base := user("normal", "")
 	other := user("other", "")
 	third := user("third", "")
@@ -143,7 +122,7 @@ func TestLookupEscapingAndUniqueness(t *testing.T) {
 	literal := user("literal", "")
 	literal.Attrs["uid"] = []string{"*)(uid=*)"}
 	c := openFixture(t, fixtureConfig(), ldaptest.New(
-		ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, base, other, third, literal,
+		ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, base, other, third, literal,
 	))
 	for _, query := range []string{"normal", "*)(uid=*"} {
 		if e, ok, err := c.FindLogin(t.Context(), query, nil); e != nil || ok || err != nil {
@@ -156,9 +135,10 @@ func TestLookupEscapingAndUniqueness(t *testing.T) {
 }
 
 func TestBinarySubject(t *testing.T) {
+	t.Parallel()
 	alice := user("alice", "")
 	alice.Attrs["objectGUID"] = []string{"\x00\xff\x2a\x3f"}
-	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice)
+	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, alice)
 	cfg := fixtureConfig()
 	cfg.IDAttr = "OBJECTGUID"
 	c := openFixture(t, cfg, f)
@@ -175,42 +155,51 @@ func TestBinarySubject(t *testing.T) {
 	}
 }
 
-func TestConfigAndPolicy(t *testing.T) {
-	effective := (Config{}).Effective()
-	if effective.Schema != SchemaAD || effective.Groups != GroupsMemberOf || !effective.BinaryID ||
+func TestConfigDefaults(t *testing.T) {
+	t.Parallel()
+	effective := (ldap.Config{}).Effective()
+	if effective.Schema != ldap.SchemaAD || effective.Groups != ldap.GroupsMemberOf || !effective.BinaryID ||
 		effective.IDAttr != "objectGUID" || effective.GroupFilter != "(objectClass=group)" || effective.ChangeAttr != "whenChanged" || effective.PageSize != 500 {
 		t.Fatalf("defaults: %+v", effective)
 	}
-	if got := (Config{Schema: SchemaOpenLDAP}).Effective().GroupFilter; got != "(objectClass=groupOfNames)" {
+	if got := (ldap.Config{Schema: ldap.SchemaOpenLDAP}).Effective().GroupFilter; got != "(objectClass=groupOfNames)" {
 		t.Fatalf("OpenLDAP group filter: %q", got)
 	}
-	var d Dir
-	if _, err := d.Connect(t.Context()); !errors.Is(err, ErrConfig) {
+}
+
+func TestZeroDirectoryAndConnection(t *testing.T) {
+	t.Parallel()
+	var d ldap.Dir
+	if _, err := d.Connect(t.Context()); !errors.Is(err, ldap.ErrConfig) {
 		t.Fatalf("zero directory: %v", err)
 	}
-	var c Conn
+	var c ldap.Conn
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := c.TLSState(); ok {
 		t.Fatal("zero connection reports TLS")
 	}
-	if err := c.BindService(t.Context()); !errors.Is(err, ErrUnavailable) {
+	if err := c.BindService(t.Context()); !errors.Is(err, ldap.ErrUnavailable) {
 		t.Fatalf("zero connection: %v", err)
 	}
+}
+
+func TestEndpointPolicy(t *testing.T) {
+	t.Parallel()
 	cfg := fixtureConfig()
-	if _, err := New(cfg, "service-secret", Options{}); !errors.Is(err, ErrConfig) {
+	if _, err := ldap.New(cfg, serviceSecret, ldap.Options{}); !errors.Is(err, ldap.ErrConfig) {
 		t.Fatalf("plaintext without policy: %v", err)
 	}
-	refused := errors.New("directory is outside the allowed destinations")
-	directory, err := New(cfg, "service-secret", Options{
+	refused := errEndpointRefused
+	directory, err := ldap.New(cfg, serviceSecret, ldap.Options{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			t.Error("denied endpoint reached the dialer")
 			return nil, refused
 		},
-		ValidateEndpoint: func(_ context.Context, ep Endpoint) error {
+		ValidateEndpoint: func(_ context.Context, ep ldap.Endpoint) error {
 			if ep.Host != "directory.example.invalid" || ep.Address != "directory.example.invalid:389" ||
-				ep.Transport != TransportPlaintext {
+				ep.Transport != ldap.TransportPlaintext {
 				t.Errorf("endpoint %+v", ep)
 			}
 			return refused
@@ -219,86 +208,41 @@ func TestConfigAndPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := directory.Connect(t.Context()); !errors.Is(err, ErrConfig) || !errors.Is(err, refused) {
+	if _, err := directory.Connect(t.Context()); !errors.Is(err, ldap.ErrConfig) || !errors.Is(err, refused) {
 		t.Fatalf("policy denial: %v", err)
 	}
+}
 
+func TestInvalidConfig(t *testing.T) {
+	t.Parallel()
+	cfg := fixtureConfig()
 	for _, url := range []string{"ldap://", "ldap://directory.example.invalid#x", "ldaps://directory.example.invalid", "ldap://user:secret@directory.example.invalid", "ldap://directory.example.invalid/dc=example"} {
 		cfg.URL = url
-		if _, err := New(cfg, "service-secret", Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ErrConfig) {
+		if _, err := ldap.New(cfg, serviceSecret, ldap.Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ldap.ErrConfig) {
 			t.Errorf("URL %q: %v", url, err)
 		}
 	}
 	cfg = fixtureConfig()
-	cfg.Groups = GroupsNested
-	if _, err := New(cfg, "service-secret", Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ErrConfig) {
+	cfg.Groups = ldap.GroupsNested
+	if _, err := ldap.New(cfg, serviceSecret, ldap.Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ldap.ErrConfig) {
 		t.Fatalf("OpenLDAP nested groups: %v", err)
 	}
 	cfg = fixtureConfig()
 	cfg.LoginAttr = "uid)(uid=*"
-	if _, err := New(cfg, "service-secret", Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ErrConfig) {
+	if _, err := ldap.New(cfg, serviceSecret, ldap.Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ldap.ErrConfig) {
 		t.Fatalf("attribute injection: %v", err)
 	}
 }
 
 func TestSecureTransports(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
 	serverCert, ca := certificate(t, now)
-	for _, mode := range []Transport{TransportLDAPS, TransportStartTLS} {
+	for _, mode := range []ldap.Transport{ldap.TransportLDAPS, ldap.TransportStartTLS} {
 		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
 			for _, expired := range []bool{false, true} {
-				f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"})
-				t.Cleanup(f.Wait)
-				serverTLS := &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12}
-				cfg := fixtureConfig()
-				cfg.Plaintext, cfg.CAPEM, cfg.ServerName = false, ca, "certificate.example.invalid"
-				dial := f.Dial
-				if mode == TransportLDAPS {
-					cfg.URL = "ldaps://directory.example.invalid"
-					dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
-						if addr != "directory.example.invalid:636" {
-							t.Errorf("LDAPS address %q", addr)
-						}
-						return f.DialTLS(ctx, serverTLS)
-					}
-				} else {
-					f.SetStartTLS(serverTLS)
-				}
-				clock := now
-				if expired {
-					clock = now.Add(2 * time.Hour)
-				}
-				dir, err := New(cfg, "service-secret", Options{DialContext: dial,
-					Now: func() time.Time { return clock }, ValidateEndpoint: func(_ context.Context, e Endpoint) error {
-						if e.Transport != mode {
-							t.Errorf("transport %q, want %q", e.Transport, mode)
-						}
-						return nil
-					}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				conn, err := dir.Connect(t.Context())
-				if expired {
-					if !errors.Is(err, ErrUnavailable) {
-						if conn != nil {
-							_ = conn.Close()
-						}
-						t.Fatalf("expired certificate: %v", err)
-					}
-					continue
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = conn.Close() })
-				state, ok := conn.TLSState()
-				if !ok || len(state.VerifiedChains) == 0 {
-					t.Fatal("no authenticated TLS peer state")
-				}
-				if err := conn.BindService(t.Context()); err != nil {
-					t.Fatal(err)
-				}
+				assertSecureTransport(t, mode, expired, now, serverCert, ca)
 			}
 		})
 	}
@@ -323,10 +267,12 @@ func certificate(t *testing.T, now time.Time) (tls.Certificate, string) {
 }
 
 func TestInterruptedRequestReleasesSlot(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"cancel", "close"} {
 		t.Run(step, func(t *testing.T) {
+			t.Parallel()
 			pipes := make(chan net.Conn, 2)
-			dir, err := New(fixtureConfig(), "service-secret", Options{
+			dir, err := ldap.New(fixtureConfig(), serviceSecret, ldap.Options{
 				MaxConns: 1, ValidateEndpoint: allowEndpoint, DialContext: func(context.Context, string, string) (net.Conn, error) {
 					client, server := net.Pipe()
 					pipes <- server
@@ -350,20 +296,8 @@ func TestInterruptedRequestReleasesSlot(t *testing.T) {
 			if _, err := ber.ReadPacket(server); err != nil {
 				t.Fatal(err)
 			}
-			if step == "cancel" {
-				cancel()
-				if err := <-result; !errors.Is(err, context.Canceled) || !errors.Is(err, ErrUnavailable) {
-					t.Fatalf("request cancellation: %v", err)
-				}
-			} else {
-				if err := c.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if err := <-result; !errors.Is(err, ErrUnavailable) {
-					t.Fatalf("concurrent close: %v", err)
-				}
-			}
-			if err := c.BindService(t.Context()); !errors.Is(err, ErrUnavailable) {
+			interruptRequest(t, c, cancel, result, step)
+			if err := c.BindService(t.Context()); !errors.Is(err, ldap.ErrUnavailable) {
 				t.Fatalf("interrupted connection remains open: %v", err)
 			}
 			c2, err := dir.Connect(t.Context())
@@ -381,11 +315,12 @@ func TestInterruptedRequestReleasesSlot(t *testing.T) {
 }
 
 func TestDialFailureReleasesSlot(t *testing.T) {
-	refused := errors.New("dial refused")
+	t.Parallel()
+	refused := errDialRefused
 	attempts := 0
 	f := ldaptest.New()
 	t.Cleanup(f.Wait)
-	dir, err := New(fixtureConfig(), "service-secret", Options{
+	dir, err := ldap.New(fixtureConfig(), serviceSecret, ldap.Options{
 		MaxConns: 1, ValidateEndpoint: allowEndpoint,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			attempts++
@@ -398,7 +333,7 @@ func TestDialFailureReleasesSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dir.Connect(t.Context()); !errors.Is(err, ErrUnavailable) || !errors.Is(err, refused) {
+	if _, err := dir.Connect(t.Context()); !errors.Is(err, ldap.ErrUnavailable) || !errors.Is(err, refused) {
 		t.Fatalf("dial failure: %v", err)
 	}
 	conn, err := dir.Connect(t.Context())
@@ -408,7 +343,7 @@ func TestDialFailureReleasesSlot(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := dir.Connect(ctx); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrUnavailable) {
+	if _, err := dir.Connect(ctx); !errors.Is(err, context.Canceled) || !errors.Is(err, ldap.ErrUnavailable) {
 		t.Fatalf("pending connect cancellation: %v", err)
 	}
 	if attempts != 2 {
@@ -427,15 +362,16 @@ func (c closeErrorConn) Close() error {
 }
 
 func TestCloseReturnsSocketErrorAndReleasesSlot(t *testing.T) {
+	t.Parallel()
 	f := ldaptest.New()
 	t.Cleanup(f.Wait)
-	closeErr := errors.New("injected close error")
-	dir, err := New(fixtureConfig(), "service-secret", Options{
+	closeErr := errSocketClose
+	dir, err := ldap.New(fixtureConfig(), serviceSecret, ldap.Options{
 		MaxConns: 1, ValidateEndpoint: allowEndpoint,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			raw, err := f.Dial(ctx, network, address)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("dial fixture: %w", err)
 			}
 			return closeErrorConn{Conn: raw, err: closeErr}, nil
 		},
@@ -449,20 +385,21 @@ func TestCloseReturnsSocketErrorAndReleasesSlot(t *testing.T) {
 			t.Fatalf("connect: %v", err)
 		}
 		first := conn.Close()
-		if !errors.Is(first, ErrUnavailable) || !errors.Is(first, closeErr) || !errors.Is(conn.Close(), first) {
+		if !errors.Is(first, ldap.ErrUnavailable) || !errors.Is(first, closeErr) || !errors.Is(conn.Close(), first) {
 			t.Fatalf("close = %v", first)
 		}
 	}
 }
 
 func TestSearchIgnoresContinuationReferences(t *testing.T) {
+	t.Parallel()
 	alice := user("alice", "")
-	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "service-secret"}, alice)
+	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, alice)
 	f.SetReference("ldap://other.example.invalid/ou=people,dc=example")
 	t.Cleanup(f.Wait)
 	var destinations []string
-	dir, err := New(fixtureConfig(), "service-secret", Options{
-		ValidateEndpoint: func(_ context.Context, e Endpoint) error {
+	dir, err := ldap.New(fixtureConfig(), serviceSecret, ldap.Options{
+		ValidateEndpoint: func(_ context.Context, e ldap.Endpoint) error {
 			destinations = append(destinations, e.Host)
 			return nil
 		},
@@ -472,15 +409,8 @@ func TestSearchIgnoresContinuationReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := connectService(t, dir)
-	entry, found, err := c.FindLogin(t.Context(), "alice", nil)
-	if err != nil || !found || entry.DN != alice.DN {
-		t.Fatalf("entry alongside reference = %+v, %t, %v", entry, found, err)
-	}
-	entry, found, err = c.FindLogin(t.Context(), "absent", nil)
-	if err != nil || found || entry != nil {
-		t.Fatalf("reference only = %+v, %t, %v", entry, found, err)
-	}
-	pulled, err := c.Pull(t.Context(), PullOptions{})
+	assertReferenceLookups(t, c, alice.DN)
+	pulled, err := c.Pull(t.Context(), ldap.PullOptions{})
 	if err != nil || len(pulled.Entries) != 1 || pulled.Entries[0].DN != alice.DN {
 		t.Fatalf("paged entries alongside reference = %+v, %v", pulled, err)
 	}
@@ -490,10 +420,11 @@ func TestSearchIgnoresContinuationReferences(t *testing.T) {
 }
 
 func TestEndpointPolicyCancellation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	d, err := New(fixtureConfig(), "service-secret", Options{
-		ValidateEndpoint: func(ctx context.Context, _ Endpoint) error {
+	d, err := ldap.New(fixtureConfig(), serviceSecret, ldap.Options{
+		ValidateEndpoint: func(ctx context.Context, _ ldap.Endpoint) error {
 			cancel()
 			return ctx.Err()
 		},
@@ -505,7 +436,155 @@ func TestEndpointPolicyCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Connect(ctx); !errors.Is(err, ErrUnavailable) || !errors.Is(err, context.Canceled) {
+	if _, err := d.Connect(ctx); !errors.Is(err, ldap.ErrUnavailable) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("endpoint policy cancellation = %v", err)
+	}
+}
+
+const (
+	userSecret    = "user-secret"
+	serviceSecret = "service-secret"
+)
+
+var errEndpointRefused = errors.New("directory is outside the allowed destinations")
+
+var errDialRefused = errors.New("dial refused")
+
+var errSocketClose = errors.New("injected close error")
+
+const (
+	objectClassAttr = "objectClass"
+)
+
+func assertUserBinds(t *testing.T, c *ldap.Conn, f *ldaptest.Server, dn string) {
+	t.Helper()
+	ctx := t.Context()
+	if err := c.BindUser(ctx, dn, userSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.BindUser(ctx, dn, "bad"); !errors.Is(err, ldap.ErrCredentials) {
+		t.Fatalf("bad password: %v", err)
+	}
+	binds := f.Binds(dn)
+	for _, pair := range [][2]string{{dn, ""}, {"", userSecret}, {" ", userSecret}} {
+		if err := c.BindUser(ctx, pair[0], pair[1]); !errors.Is(err, ldap.ErrCredentials) {
+			t.Fatalf("empty credentials: %v", err)
+		}
+	}
+	if f.Binds(dn) != binds || f.Binds("") != 0 || f.Binds(" ") != 0 {
+		t.Fatal("empty credentials reached a bind")
+	}
+}
+
+func assertSecureTransport(t *testing.T, mode ldap.Transport, expired bool, now time.Time, serverCert tls.Certificate, ca string) {
+	t.Helper()
+	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret})
+	t.Cleanup(f.Wait)
+	serverTLS := &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12}
+	cfg := fixtureConfig()
+	cfg.Plaintext, cfg.CAPEM, cfg.ServerName = false, ca, "certificate.example.invalid"
+	dial := f.Dial
+	if mode == ldap.TransportLDAPS {
+		cfg.URL = "ldaps://directory.example.invalid"
+		dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if addr != "directory.example.invalid:636" {
+				t.Errorf("LDAPS address %q", addr)
+			}
+			return f.DialTLS(ctx, serverTLS)
+		}
+	} else {
+		f.SetStartTLS(serverTLS)
+	}
+	clock := now
+	if expired {
+		clock = now.Add(2 * time.Hour)
+	}
+	dir, err := ldap.New(cfg, serviceSecret, ldap.Options{DialContext: dial,
+		Now: func() time.Time { return clock }, ValidateEndpoint: func(_ context.Context, e ldap.Endpoint) error {
+			if e.Transport != mode {
+				t.Errorf("transport %q, want %q", e.Transport, mode)
+			}
+			return nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTLSConnection(t, dir, expired)
+}
+
+func assertTLSConnection(t *testing.T, dir *ldap.Dir, expired bool) {
+	t.Helper()
+	conn, err := dir.Connect(t.Context())
+	if expired {
+		if !errors.Is(err, ldap.ErrUnavailable) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expired certificate: %v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	state, ok := conn.TLSState()
+	if !ok || len(state.VerifiedChains) == 0 {
+		t.Fatal("no authenticated TLS peer state")
+	}
+	if err := conn.BindService(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func interruptRequest(t *testing.T, c *ldap.Conn, cancel context.CancelFunc, result <-chan error, step string) {
+	t.Helper()
+	if step == "cancel" {
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) || !errors.Is(err, ldap.ErrUnavailable) {
+			t.Fatalf("request cancellation: %v", err)
+		}
+	} else {
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-result; !errors.Is(err, ldap.ErrUnavailable) {
+			t.Fatalf("concurrent close: %v", err)
+		}
+	}
+}
+
+func assertReferenceLookups(t *testing.T, c *ldap.Conn, dn string) {
+	t.Helper()
+	entry, found, err := c.FindLogin(t.Context(), "alice", nil)
+	if err != nil || !found || entry.DN != dn {
+		t.Fatalf("entry alongside reference = %+v, %t, %v", entry, found, err)
+	}
+	entry, found, err = c.FindLogin(t.Context(), "absent", nil)
+	if err != nil || found || entry != nil {
+		t.Fatalf("reference only = %+v, %t, %v", entry, found, err)
+	}
+}
+
+func assertUserLookups(t *testing.T, c *ldap.Conn, dn string) {
+	t.Helper()
+	ctx := t.Context()
+	got, ok, err := c.FindLogin(ctx, "alice", []string{teamDN})
+	if err != nil || !ok {
+		t.Fatalf("lookup got %v, %v, %v", got, ok, err)
+	}
+	if got.DN != dn || got.Subject != "uuid-alice" || got.Login != "alice" ||
+		got.Email != "alice@example.invalid" || !got.Active || !slices.Equal(got.Groups, []string{teamDN}) {
+		t.Fatalf("user %+v", got)
+	}
+	assertInactiveUserLookup(t, c)
+}
+
+func assertInactiveUserLookup(t *testing.T, c *ldap.Conn) {
+	t.Helper()
+	ctx := t.Context()
+	got, ok, err := c.FindSubject(ctx, "uuid-bob", []string{teamDN})
+	if err != nil || !ok || got.Active || len(got.Groups) != 0 {
+		t.Fatalf("inactive user got %v, %v, %v", got, ok, err)
 	}
 }

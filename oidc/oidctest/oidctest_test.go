@@ -14,6 +14,7 @@ import (
 )
 
 func TestTLSProviderServesAClient(t *testing.T) {
+	t.Parallel()
 	p, err := oidctest.NewTLS()
 	if err != nil {
 		t.Fatal(err)
@@ -24,10 +25,10 @@ func TestTLSProviderServesAClient(t *testing.T) {
 	client := oidc.New(oidc.Options{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 	}})
-	cfg := oidc.Config{Issuer: p.URL(), ClientID: "web", RedirectURL: "https://app.example/cb",
+	cfg := oidc.Config{Issuer: p.URL(), ClientID: clientID, RedirectURL: "https://app.example/cb",
 		Scopes: []string{"openid"}, ClockSkew: time.Minute}
 	now := time.Now()
-	p.SetClaims(map[string]any{"iss": p.URL(), "aud": "web", "sub": "u1", "nonce": "n",
+	p.SetClaims(map[string]any{"iss": p.URL(), "aud": clientID, "sub": "u1", "nonce": "n",
 		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix()})
 	req := oidc.AuthRequest{State: "s", Nonce: "n", Verifier: "0123456789012345678901234567890123456789012"}
 	tok, err := client.Exchange(t.Context(), cfg, p.Code(), req)
@@ -40,6 +41,7 @@ func TestTLSProviderServesAClient(t *testing.T) {
 }
 
 func TestClientSecretPost(t *testing.T) {
+	t.Parallel()
 	p, err := oidctest.New("https://issuer.example")
 	if err != nil {
 		t.Fatal(err)
@@ -47,12 +49,12 @@ func TestClientSecretPost(t *testing.T) {
 	if p.Certificate() != nil {
 		t.Fatal("in-process provider has a certificate")
 	}
-	p.RequireClientSecretPost("web", "secret")
+	p.RequireClientSecretPost(clientID, "secret")
 	post := func(form string) int {
 		r, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://issuer.example/token", nil)
 		r.PostForm = map[string][]string{"code": {p.Code()}}
 		if form != "" {
-			r.PostForm["client_id"], r.PostForm["client_secret"] = []string{"web"}, []string{form}
+			r.PostForm["client_id"], r.PostForm["client_secret"] = []string{clientID}, []string{form}
 		}
 		r.Form = r.PostForm
 		resp, err := p.RoundTrip(r)
@@ -69,3 +71,7 @@ func TestClientSecretPost(t *testing.T) {
 		t.Fatalf("credentials in body: %d", got)
 	}
 }
+
+const (
+	clientID = "web"
+)
