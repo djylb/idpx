@@ -429,7 +429,7 @@ func inScope(rawDN, base string, scope int64) bool {
 	if rest, below := strings.CutSuffix(dn, ","+base); below {
 		switch scope {
 		case goldap.ScopeSingleLevel:
-			in = in || !strings.Contains(rest, ",")
+			in = !strings.Contains(rest, ",") // in is false here: the base itself is not in a one-level scope
 		case goldap.ScopeWholeSubtree:
 			in = true
 		}

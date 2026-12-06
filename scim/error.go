@@ -27,7 +27,11 @@ func PreconditionFailed() *Error {
 	return &Error{Status: http.StatusPreconditionFailed, Detail: "version mismatch"}
 }
 
-// scimType values (RFC 7644 §3.12).
+// scimType values (RFC 7644 §3.12). The package itself reports only some of
+// them; the rest are public for Directory implementations to return in an
+// Error, so the unused-constant inspection does not apply.
+//
+//goland:noinspection GoUnusedConst
 const (
 	TypeInvalidFilter = "invalidFilter"
 	TypeTooMany       = "tooMany"

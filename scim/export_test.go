@@ -1,15 +1,19 @@
 package scim
 
-func HintForTest(n filter, indexed ...string) (string, string, bool) {
-	return hint(n, indexed...)
+// TestFilter is an opaque handle on a parsed filter for the external tests.
+type TestFilter struct{ f filter }
+
+func HintForTest(n TestFilter, indexed ...string) (string, string, bool) {
+	return hint(n.f, indexed...)
 }
 
-func ParseFilterForTest(s, schema string) (filter, error) {
-	return parseFilter(s, schema)
+func ParseFilterForTest(s, schema string) (TestFilter, error) {
+	f, err := parseFilter(s, schema)
+	return TestFilter{f}, err
 }
 
-func MatchUserForTest(n filter, user *User) bool {
-	return n.match(userView(user))
+func MatchUserForTest(n TestFilter, user *User) bool {
+	return n.f.match(userView(user))
 }
 
-func FilterPresentForTest(n filter) bool { return !n.empty() }
+func FilterPresentForTest(n TestFilter) bool { return !n.f.empty() }

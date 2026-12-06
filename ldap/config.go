@@ -99,22 +99,23 @@ type Config struct {
 
 // Effective fills in the defaults for a copy of c.
 func (c Config) Effective() Config {
-	if c.Schema == "" {
-		c.Schema = SchemaAD
+	out := c
+	if out.Schema == "" {
+		out.Schema = SchemaAD
 	}
-	if c.Groups == "" {
-		c.Groups = GroupsMemberOf
+	if out.Groups == "" {
+		out.Groups = GroupsMemberOf
 	}
-	c = c.withSchemaDefaults()
-	c.BinaryID = c.BinaryID || strings.EqualFold(c.IDAttr, "objectGUID")
-	if c.EmailAttr == "" {
-		c.EmailAttr = "mail"
+	out.setSchemaDefaults()
+	out.BinaryID = out.BinaryID || strings.EqualFold(out.IDAttr, "objectGUID")
+	if out.EmailAttr == "" {
+		out.EmailAttr = "mail"
 	}
-	c = c.withGroupAndChangeDefaults()
-	if c.PageSize == 0 {
-		c.PageSize = 500
+	out.setGroupAndChangeDefaults()
+	if out.PageSize == 0 {
+		out.PageSize = 500
 	}
-	return c
+	return out
 }
 
 var attributeDescription = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z0-9-]*|(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))+)(?:;[A-Za-z0-9-]+)*$`)
@@ -193,10 +194,10 @@ var (
 	ErrProviderResponse = errors.New("ldap: invalid directory response")
 )
 
-func (c Config) withSchemaDefaults() Config {
+func (c *Config) setSchemaDefaults() {
 	switch c.Schema {
 	case SchemaAD:
-		c = c.withADDefaults()
+		c.setADDefaults()
 	case SchemaOpenLDAP:
 		if c.UserFilter == "" {
 			c.UserFilter = "(objectClass=inetOrgPerson)"
@@ -210,10 +211,9 @@ func (c Config) withSchemaDefaults() Config {
 	case SchemaCustom:
 		// A custom schema supplies the attributes and filter explicitly.
 	}
-	return c
 }
 
-func (c Config) withGroupAndChangeDefaults() Config {
+func (c *Config) setGroupAndChangeDefaults() {
 	if c.GroupFilter == "" {
 		c.GroupFilter = "(objectClass=groupOfNames)"
 		if c.Schema == SchemaAD {
@@ -226,7 +226,6 @@ func (c Config) withGroupAndChangeDefaults() Config {
 			c.ChangeAttr = "whenChanged"
 		}
 	}
-	return c
 }
 
 func (c Config) validateGroups() error {
@@ -290,7 +289,7 @@ func isLDAPOrigin(u *url.URL, raw string) bool {
 		!u.ForceQuery && u.RawQuery == "" && !strings.Contains(raw, "#") && (u.Path == "" || u.Path == "/")
 }
 
-func (c Config) withADDefaults() Config {
+func (c *Config) setADDefaults() {
 	if c.UserFilter == "" {
 		c.UserFilter = "(&(objectCategory=person)(objectClass=user))"
 	}
@@ -303,5 +302,4 @@ func (c Config) withADDefaults() Config {
 	if c.ActiveFilter == "" {
 		c.ActiveFilter = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
 	}
-	return c
 }

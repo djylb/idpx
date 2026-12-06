@@ -15,6 +15,6 @@ func ClaimsForTest(get func(any) error) (map[string]any, error) {
 	return claims(get)
 }
 
-func NewTestBoundedBody(body io.ReadCloser, remaining int64) *boundedBody {
+func NewTestBoundedBody(body io.ReadCloser, remaining int64) io.Reader {
 	return &boundedBody{rc: body, remaining: remaining}
 }

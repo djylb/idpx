@@ -16,9 +16,10 @@ import (
 
 // Schema and message URNs.
 const (
-	SchemaUser   = "urn:ietf:params:scim:schemas:core:2.0:User"
-	SchemaGroup  = "urn:ietf:params:scim:schemas:core:2.0:Group"
-	SchemaList   = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+	SchemaUser  = "urn:ietf:params:scim:schemas:core:2.0:User"
+	SchemaGroup = "urn:ietf:params:scim:schemas:core:2.0:Group"
+	SchemaList  = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+	//goland:noinspection GoUnusedConst -- RFC 7644 §3.5.2 PatchOp URN for API clients; the server accepts PATCH bodies without checking schemas
 	SchemaPatch  = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 	SchemaError  = "urn:ietf:params:scim:api:messages:2.0:Error"
 	schemaSPC    = "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"
