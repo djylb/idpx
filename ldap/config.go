@@ -106,12 +106,12 @@ func (c Config) Effective() Config {
 	if out.Groups == "" {
 		out.Groups = GroupsMemberOf
 	}
-	out.setSchemaDefaults()
+	setSchemaDefaults(&out)
 	out.BinaryID = out.BinaryID || strings.EqualFold(out.IDAttr, "objectGUID")
 	if out.EmailAttr == "" {
 		out.EmailAttr = "mail"
 	}
-	out.setGroupAndChangeDefaults()
+	setGroupAndChangeDefaults(&out)
 	if out.PageSize == 0 {
 		out.PageSize = 500
 	}
@@ -194,10 +194,10 @@ var (
 	ErrProviderResponse = errors.New("ldap: invalid directory response")
 )
 
-func (c *Config) setSchemaDefaults() {
+func setSchemaDefaults(c *Config) {
 	switch c.Schema {
 	case SchemaAD:
-		c.setADDefaults()
+		setADDefaults(c)
 	case SchemaOpenLDAP:
 		if c.UserFilter == "" {
 			c.UserFilter = "(objectClass=inetOrgPerson)"
@@ -213,7 +213,7 @@ func (c *Config) setSchemaDefaults() {
 	}
 }
 
-func (c *Config) setGroupAndChangeDefaults() {
+func setGroupAndChangeDefaults(c *Config) {
 	if c.GroupFilter == "" {
 		c.GroupFilter = "(objectClass=groupOfNames)"
 		if c.Schema == SchemaAD {
@@ -289,7 +289,7 @@ func isLDAPOrigin(u *url.URL, raw string) bool {
 		!u.ForceQuery && u.RawQuery == "" && !strings.Contains(raw, "#") && (u.Path == "" || u.Path == "/")
 }
 
-func (c *Config) setADDefaults() {
+func setADDefaults(c *Config) {
 	if c.UserFilter == "" {
 		c.UserFilter = "(&(objectCategory=person)(objectClass=user))"
 	}

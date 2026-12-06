@@ -476,7 +476,7 @@ func assertUserCreationErrors(t *testing.T, h http.Handler) {
 
 func assertUserPatch(t *testing.T, d *memDir, h http.Handler) {
 	t.Helper()
-	code, m := do(t, h, "PATCH", "Users/id1", `{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+	code, m := do(t, h, "PATCH", "Users/id1", `{"schemas":["`+scim.SchemaPatch+`"],
 		"Operations":[{"op":"Replace","path":"active","value":"False"},{"op":"replace","path":"name.givenName","value":"A"},
 		{"op":"add","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber","value":"7"},
 		{"op":"replace","path":"emails[type eq \"work\"].value","value":"ann@new.example"}]}`)
