@@ -2,8 +2,8 @@ package ldap
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +25,13 @@ type Pulled struct {
 }
 
 const generalizedTime = "20060102150405"
+
+// ChangeAfter reports whether a is a valid timestamp later than b.
+func ChangeAfter(a, b string) bool {
+	first, ok := parseChangeTime(a)
+	second, previous := parseChangeTime(b)
+	return ok && (!previous || first.After(second))
+}
 
 // Since returns the lower bound for the next incremental read, in the
 // LDAP Generalized Time format of cursor. Cursors use full seconds with
@@ -66,9 +73,10 @@ const (
 
 // PullOptions selects the lower bound, membership and progress reporting.
 type PullOptions struct {
-	Since   string      // Empty reads all users.
-	Groups  bool        // Read group membership in the configured mode.
-	OnPhase func(Phase) // Called synchronously before each phase that runs.
+	Since        string      // Empty reads all users.
+	Groups       bool        // Read group membership in the configured mode.
+	NestedGroups []string    // Nil enumerates groups, as in Conn.Complete.
+	OnPhase      func(Phase) // Called synchronously before each phase that runs.
 }
 
 // Pull reads users changed on or after options.Since. Nested and group-search
@@ -81,8 +89,7 @@ func (c *Conn) Pull(ctx context.Context, options PullOptions) (Pulled, error) {
 		return Pulled{}, err
 	}
 	cfg := s.dir.cfg
-	pullGroups := options.Groups && cfg.Groups != GroupsMemberOf
-	if pullGroups && cfg.GroupBase == "" {
+	if options.Groups && cfg.Groups == GroupsNested && options.NestedGroups == nil && cfg.GroupBase == "" {
 		return Pulled{}, fmt.Errorf("%w: group pull requires a group base", ErrConfig)
 	}
 	filter, err := pullFilter(cfg, options.Since)
@@ -93,167 +100,272 @@ func (c *Conn) Pull(ctx context.Context, options PullOptions) (Pulled, error) {
 	if err != nil {
 		return Pulled{}, err
 	}
-	if len(out.Entries) == 0 {
-		return out, nil
-	}
-	if err := c.finishPull(ctx, cfg, options, filter, out.Entries, pullGroups); err != nil {
+	if err := c.finishPull(ctx, cfg, options, filter, out.Entries); err != nil {
 		return Pulled{}, err
+	}
+	for i := range out.Entries {
+		out.Entries[i].raw = nil
+		out.Entries[i].memberValue = ""
 	}
 	return out, nil
 }
 
-func (c *Conn) pullGroups(ctx context.Context, entries []Entry) error {
+func (c *Conn) groupNames(ctx context.Context) ([]string, error) {
 	cfg := c.session.dir.cfg
-	byDN := make(map[string][]int, len(entries))
-	for i, entry := range entries {
-		if key := dnKey(entry.DN); key != "" {
-			byDN[key] = append(byDN[key], i)
-		}
+	if cfg.GroupBase == "" {
+		return nil, fmt.Errorf("%w: nested groups require a group base or candidate DNs", ErrConfig)
 	}
 	var groups []string
-	if err := c.paged(ctx, cfg.GroupBase, paren(cfg.GroupFilter), []string{noAttributes}, func(e *goldap.Entry) {
+	err := c.paged(ctx, cfg.GroupBase, paren(cfg.GroupFilter), []string{noAttributes}, func(e *goldap.Entry) error {
 		groups = append(groups, e.DN)
-	}); err != nil {
-		return err
-	}
-	for _, dn := range groups {
-		key := dnKey(dn)
-		if key == "" {
-			continue
+		return nil
+	})
+	return groups, err
+}
+
+func (c *Conn) pullGroups(ctx context.Context, entries []Entry, candidates []string) error {
+	cfg := c.session.dir.cfg
+	switch cfg.Groups {
+	case GroupsMemberOf:
+		for i := range entries {
+			groups, err := c.directMembership(ctx, entries[i].raw)
+			if err != nil {
+				return err
+			}
+			entries[i].Groups = groups
 		}
-		members, err := c.members(ctx, dn)
+		return nil
+	case GroupsNested:
+		return c.pullNested(ctx, entries, candidates)
+	case GroupsSearch:
+		return c.pullGroupSearch(ctx, entries)
+	}
+	return ErrConfig
+}
+
+func (c *Conn) pullNested(ctx context.Context, entries []Entry, candidates []string) error {
+	partial := candidates != nil
+	if !partial {
+		var err error
+		candidates, err = c.groupNames(ctx)
 		if err != nil {
 			return err
 		}
-		for _, member := range members {
-			for _, i := range byDN[dnKey(member)] {
+	}
+	byDN := make(map[string]int, len(entries))
+	for i := range entries {
+		byDN[NormalizeDN(entries[i].DN)] = i
+		entries[i].GroupsPartial = partial
+	}
+	cfg := c.session.dir.cfg
+	for _, dn := range candidates {
+		key := NormalizeDN(dn)
+		if key == "" {
+			return failure(ErrInvalidGroupDN, ErrConfig, nil)
+		}
+		filter := "(&" + paren(cfg.UserFilter) + nestedFilter(dn) + ")"
+		if err := c.paged(ctx, cfg.UserBase, filter, []string{noAttributes}, func(e *goldap.Entry) error {
+			if i, ok := byDN[NormalizeDN(e.DN)]; ok {
 				entries[i].Groups = append(entries[i].Groups, key)
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// members reads the member DNs of a group.
-func (c *Conn) members(ctx context.Context, dn string) ([]string, error) {
+func (c *Conn) pullGroupSearch(ctx context.Context, entries []Entry) error {
 	cfg := c.session.dir.cfg
-	var out []string
-	if cfg.Groups == GroupsNested {
-		return c.nestedMembers(ctx, cfg, dn)
+	keyOf := membershipKey(cfg)
+	users := make(map[string][]int, len(entries))
+	for i, entry := range entries {
+		key := keyOf(entry.memberValue)
+		users[key] = append(users[key], i)
 	}
-	// Active Directory can return a range when asked for member.
-	attr := "member"
-	for {
-		res, err := c.search(ctx, dn, goldap.ScopeBaseObject, 1, paren(cfg.GroupFilter), []string{attr}, nil)
-		if len(out) == 0 && missingGroup(res, err) {
-			return nil, nil
+	assign := func(group *goldap.Entry, members []string) error {
+		return assignMembership(entries, users, NormalizeDN(group.DN), members, keyOf)
+	}
+	// Finish the paged search before issuing any range reads.
+	var pending []*goldap.Entry
+	if err := c.paged(ctx, cfg.GroupBase, paren(cfg.GroupFilter), []string{cfg.MemberAttr}, func(e *goldap.Entry) error {
+		values, more, err := attributeRange(e, cfg.MemberAttr, 0)
+		if err != nil {
+			return err
 		}
+		if more {
+			pending = append(pending, e)
+			return nil
+		}
+		return assign(e, values)
+	}); err != nil {
+		return err
+	}
+	for _, group := range pending {
+		members, err := c.attributeValues(ctx, group, cfg.MemberAttr)
+		if err != nil {
+			return err
+		}
+		if err := assign(group, members); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func membershipKey(cfg Config) func(string) string {
+	if cfg.MemberValueAttr != "" {
+		return func(value string) string { return value }
+	}
+	return NormalizeDN
+}
+
+func assignMembership(entries []Entry, users map[string][]int, group string, members []string, keyOf func(string) string) error {
+	for _, member := range members {
+		key := keyOf(member)
+		if key == "" {
+			return failure(ErrIncompleteMembership, ErrProviderResponse, nil)
+		}
+		for _, i := range users[key] {
+			entries[i].Groups = append(entries[i].Groups, group)
+		}
+	}
+	return nil
+}
+
+// attributeValues reads a normal multivalued attribute or an AD range.
+func (c *Conn) attributeValues(ctx context.Context, entry *goldap.Entry, attr string) ([]string, error) {
+	dn := entry.DN
+	var out []string
+	for {
+		values, more, err := attributeRange(entry, attr, len(out))
 		if err != nil {
 			return nil, err
-		}
-		if len(res.Entries) != 1 {
-			return nil, fmt.Errorf("%w: %w", ErrProviderResponse, errMemberRange)
-		}
-		values, more, err := memberRange(res.Entries[0], len(out))
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrProviderResponse, err)
 		}
 		out = append(out, values...)
 		if !more {
 			return out, nil
 		}
-		attr = "member;range=" + strconv.Itoa(len(out)) + "-*"
+		next := attr + ";range=" + strconv.Itoa(len(out)) + "-*"
+		res, err := c.search(ctx, dn, goldap.ScopeBaseObject, 1, "(objectClass=*)", []string{next}, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(res.Entries) != 1 || NormalizeDN(res.Entries[0].DN) != NormalizeDN(dn) {
+			return nil, failure(ErrIncompleteMembership, ErrProviderResponse, nil)
+		}
+		entry = res.Entries[0]
 	}
 }
 
-var errMemberRange = errors.New("ldap: invalid member range")
-
-func memberRange(e *goldap.Entry, offset int) ([]string, bool, error) {
+func attributeRange(e *goldap.Entry, attr string, offset int) ([]string, bool, error) {
 	var ranged *goldap.EntryAttribute
 	var bounds string
+	prefix := strings.ToLower(attr) + ";range="
 	for _, a := range e.Attributes {
-		if suffix, ok := strings.CutPrefix(strings.ToLower(a.Name), "member;range="); ok {
+		if suffix, ok := strings.CutPrefix(strings.ToLower(a.Name), prefix); ok {
 			if ranged != nil {
-				return nil, false, errMemberRange
+				return nil, false, failure(ErrIncompleteMembership, ErrProviderResponse, nil)
 			}
 			ranged, bounds = a, suffix
 		}
 	}
-	plain := e.GetEqualFoldAttributeValues("member")
+	plain := e.GetEqualFoldAttributeValues(attr)
 	if ranged == nil && offset == 0 {
 		return plain, false, nil
 	}
-	if ranged == nil || len(plain) != 0 || len(ranged.Values) == 0 {
-		return nil, false, errMemberRange
+	if ranged != nil && len(plain) == 0 && len(ranged.Values) != 0 {
+		if more, ok := checkMemberBounds(bounds, offset, len(ranged.Values)); ok {
+			return ranged.Values, more, nil
+		}
 	}
-	more, err := checkMemberBounds(bounds, offset, len(ranged.Values))
-	if err != nil {
-		return nil, false, err
-	}
-	return ranged.Values, more, nil
+	return nil, false, failure(ErrIncompleteMembership, ErrProviderResponse, nil)
 }
 
-func checkMemberBounds(bounds string, offset, count int) (bool, error) {
-	low, high, ok := strings.Cut(bounds, "-")
-	start, err := strconv.Atoi(low)
-	if !ok || err != nil || start != offset {
-		return false, errMemberRange
+func checkMemberBounds(bounds string, offset, count int) (bool, bool) {
+	low, high, split := strings.Cut(bounds, "-")
+	if !split || low != strconv.Itoa(offset) {
+		return false, false
 	}
 	if high == "*" {
-		return false, nil
+		return false, true
 	}
 	end, err := strconv.Atoi(high)
-	if err != nil || end < start || end-start != count-1 {
-		return false, errMemberRange
-	}
-	return true, nil
+	return true, err == nil && end >= offset && end-offset == count-1
 }
 
-func (c *Conn) paged(ctx context.Context, base, filter string, attrs []string, onEntry func(*goldap.Entry)) error {
-	paging := goldap.NewControlPaging(c.session.dir.cfg.PageSize)
+func (c *Conn) paged(ctx context.Context, base, filter string, attrs []string, onEntry func(*goldap.Entry) error) error {
+	caps, err := c.directoryCapabilities(ctx)
+	if err != nil {
+		return err
+	}
+	var paging *goldap.ControlPaging
+	var controls []goldap.Control
+	if caps.paging && !c.session.dir.cfg.DisablePaging {
+		paging = goldap.NewControlPaging(c.session.dir.cfg.PageSize)
+		controls = []goldap.Control{paging}
+	}
+	seen := map[string]bool{}
 	for {
-		res, err := c.search(ctx, base, goldap.ScopeWholeSubtree, 0, filter, attrs, []goldap.Control{paging})
+		res, err := c.search(ctx, base, goldap.ScopeWholeSubtree, 0, filter, attrs, controls)
 		if err != nil {
 			return err
 		}
-		for _, e := range res.Entries {
-			onEntry(e)
+		if visitErr := visitEntries(res.Entries, seen, onEntry); visitErr != nil {
+			return visitErr
 		}
-		control, ok := goldap.FindControl(res.Controls, goldap.ControlTypePaging).(*goldap.ControlPaging)
-		if !ok || len(control.Cookie) == 0 {
+		if paging == nil {
 			return nil
 		}
-		paging.SetCookie(control.Cookie)
+		cookie, err := pageCookie(res)
+		if err != nil || len(cookie) == 0 {
+			return err
+		}
+		paging.SetCookie(cookie)
 	}
 }
 
-func (c *Conn) pullActive(ctx context.Context, cfg Config, filter string, entries []Entry) error {
-	activeFilter := "(&" + filter + paren(cfg.ActiveFilter) + ")"
-	active := map[string]bool{}
-	if err := c.paged(ctx, cfg.UserBase, activeFilter, []string{noAttributes}, func(e *goldap.Entry) {
-		if key := dnKey(e.DN); key != "" {
-			active[key] = true
+func visitEntries(entries []*goldap.Entry, seen map[string]bool, onEntry func(*goldap.Entry) error) error {
+	for _, entry := range entries {
+		key := NormalizeDN(entry.DN)
+		if key == "" {
+			return failure(ErrDirectoryResponse, ErrProviderResponse, nil)
 		}
-	}); err != nil {
-		return err
-	}
-	for i := range entries {
-		entries[i].Active = active[dnKey(entries[i].DN)]
+		if seen[key] {
+			return failure(ErrDuplicateIdentity, ErrProviderResponse, nil)
+		}
+		seen[key] = true
+		if err := onEntry(entry); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (c *Conn) nestedMembers(ctx context.Context, cfg Config, dn string) ([]string, error) {
-	var out []string
-	filter := "(&" + paren(cfg.UserFilter) + nestedFilter(dn) + ")"
-	err := c.paged(ctx, cfg.UserBase, filter, []string{noAttributes}, func(e *goldap.Entry) {
-		out = append(out, e.DN)
-	})
-	return out, err
+func pageCookie(res *goldap.SearchResult) ([]byte, error) {
+	control, ok := goldap.FindControl(res.Controls, goldap.ControlTypePaging).(*goldap.ControlPaging)
+	if !ok || len(control.Cookie) != 0 && len(res.Entries) == 0 {
+		return nil, failure(ErrIncompletePaging, ErrProviderResponse, nil)
+	}
+	return slices.Clone(control.Cookie), nil
 }
 
-func missingGroup(res *goldap.SearchResult, err error) bool {
-	return goldap.IsErrorWithCode(err, goldap.LDAPResultNoSuchObject) || (err == nil && len(res.Entries) == 0)
+func (c *Conn) pullActive(ctx context.Context, cfg Config, filter string, entries []Entry) error {
+	activeFilter := "(&" + filter + paren(cfg.ActiveFilter) + ")"
+	known := make(map[string]int, len(entries))
+	for i := range entries {
+		known[NormalizeDN(entries[i].DN)] = i
+		entries[i].Active = false
+	}
+	return c.paged(ctx, cfg.UserBase, activeFilter, []string{noAttributes}, func(e *goldap.Entry) error {
+		i, ok := known[NormalizeDN(e.DN)]
+		if !ok {
+			return failure(ErrDirectoryChanged, ErrProviderResponse, nil)
+		}
+		entries[i].Active = true
+		return nil
+	})
 }
 
 func pullFilter(cfg Config, since string) (string, error) {
@@ -270,18 +382,23 @@ func pullFilter(cfg Config, since string) (string, error) {
 func (c *Conn) pullUsers(ctx context.Context, cfg Config, filter string, options PullOptions) (Pulled, error) {
 	attrs := append(userAttrs(cfg, options.Groups), cfg.ChangeAttr)
 	var out Pulled
-	var latest time.Time
+	subjects := map[string]bool{}
 	options.phase(PhaseUsers)
-	err := c.paged(ctx, cfg.UserBase, filter, attrs, func(e *goldap.Entry) {
-		entry := userEntry(cfg, e, options.Groups)
-		if entry.Subject == "" {
-			return
+	err := c.paged(ctx, cfg.UserBase, filter, attrs, func(e *goldap.Entry) error {
+		entry, err := userEntry(cfg, e, options.Groups)
+		if err != nil {
+			return err
 		}
+		if subjects[entry.Subject] {
+			return failure(ErrDuplicateIdentity, ErrProviderResponse, nil)
+		}
+		subjects[entry.Subject] = true
 		value := e.GetEqualFoldAttributeValue(cfg.ChangeAttr)
-		if stamp, ok := parseChangeTime(value); ok && (out.Cursor == "" || stamp.After(latest)) {
-			latest, out.Cursor = stamp, value
+		if ChangeAfter(value, out.Cursor) {
+			out.Cursor = value
 		}
 		out.Entries = append(out.Entries, entry)
+		return nil
 	})
 	if err != nil {
 		return Pulled{}, err
@@ -295,16 +412,21 @@ func (options PullOptions) phase(phase Phase) {
 	}
 }
 
-func (c *Conn) finishPull(ctx context.Context, cfg Config, options PullOptions, filter string, entries []Entry, pullGroups bool) error {
+func (c *Conn) finishPull(ctx context.Context, cfg Config, options PullOptions, filter string, entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
 	if cfg.ActiveFilter != "" {
 		options.phase(PhaseActive)
 		if err := c.pullActive(ctx, cfg, filter, entries); err != nil {
 			return err
 		}
 	}
-	if pullGroups {
-		options.phase(PhaseGroups)
-		if err := c.pullGroups(ctx, entries); err != nil {
+	if options.Groups {
+		if cfg.Groups != GroupsMemberOf {
+			options.phase(PhaseGroups)
+		}
+		if err := c.pullGroups(ctx, entries, options.NestedGroups); err != nil {
 			return err
 		}
 	}

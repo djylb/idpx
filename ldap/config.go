@@ -2,12 +2,14 @@ package ldap
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +49,8 @@ const (
 
 // Endpoint describes the destination presented to the caller's policy.
 type Endpoint struct {
+	URL       string
+	Index     int // Position in Config.URLs.
 	Host      string
 	Address   string // Host and port in net.Dial form.
 	Transport Transport
@@ -57,6 +61,11 @@ type Endpoint struct {
 // the default timeouts and connection limit.
 type Options struct {
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+
+	// DialEndpoint replaces DialContext when the dial policy depends on transport.
+	// Return an error matching ErrConfig for a destination rejected by policy.
+	DialEndpoint func(ctx context.Context, endpoint Endpoint) (net.Conn, error)
+	RootCAs      *x509.CertPool // Used when Config.CAPEM is empty.
 
 	// ValidateEndpoint runs for every connection, before dialing. It may
 	// enforce policy on any endpoint and is required for plaintext.
@@ -69,37 +78,42 @@ type Options struct {
 	Now            func() time.Time // Affects only TLS verification. Nil uses the system clock.
 }
 
-// Config describes a directory. URL and UserBase are required. The zero
+// Config describes a directory. URLs and UserBase are required. The zero
 // value of the remaining fields uses secure transport and schema defaults.
 type Config struct {
-	URL        string
+	URLs       []string
 	CAPEM      string // Empty uses the system trust store.
-	ServerName string // Empty uses the host in URL.
+	ServerName string // Empty uses the host of each endpoint.
 
 	Schema Schema // Zero uses SchemaAD.
 	BindDN string // Empty leaves a fresh connection anonymous.
 
-	UserBase     string
-	UserFilter   string
-	LoginAttr    string
-	IDAttr       string
-	EmailAttr    string
-	ActiveFilter string
+	UserBase        string
+	UserFilter      string
+	LoginAttr       string
+	IDAttr          string
+	EmailAttr       string
+	DisplayNameAttr string
+	ActiveFilter    string
 
-	Groups      GroupMode // Zero uses GroupsMemberOf.
-	GroupBase   string    // Required for GroupsSearch and nested group pulls.
-	GroupFilter string
+	Groups          GroupMode // Zero uses GroupsMemberOf.
+	GroupBase       string    // Required for GroupsSearch and nested group pulls.
+	GroupFilter     string
+	MemberAttr      string // Zero uses member.
+	MemberValueAttr string // Exact user attribute value. Zero uses the user DN.
 
 	ChangeAttr string // Zero uses whenChanged for AD and modifyTimestamp otherwise.
 
-	PageSize  uint32 // Zero uses 500.
-	Plaintext bool   // Applies to ldap://. Requires Options.ValidateEndpoint.
-	BinaryID  bool   // Encodes IDAttr values as hex. Implicit for objectGUID.
+	PageSize      uint32 // Zero uses 500.
+	DisablePaging bool   // Always use an unpaged search.
+	Plaintext     bool   // Applies to ldap://. Requires Options.ValidateEndpoint.
+	BinaryID      bool   // Encodes IDAttr values as hex. Implicit for objectGUID.
 }
 
 // Effective fills in the defaults for a copy of c.
 func (c Config) Effective() Config {
 	out := c
+	out.URLs = slices.Clone(c.URLs)
 	if out.Schema == "" {
 		out.Schema = SchemaAD
 	}
@@ -110,6 +124,12 @@ func (c Config) Effective() Config {
 	out.BinaryID = out.BinaryID || strings.EqualFold(out.IDAttr, "objectGUID")
 	if out.EmailAttr == "" {
 		out.EmailAttr = "mail"
+	}
+	if out.DisplayNameAttr == "" {
+		out.DisplayNameAttr = "displayName"
+	}
+	if out.MemberAttr == "" {
+		out.MemberAttr = "member"
 	}
 	setGroupAndChangeDefaults(&out)
 	if out.PageSize == 0 {
@@ -129,27 +149,32 @@ func (c Config) validate() error {
 	if err := c.validateGroups(); err != nil {
 		return err
 	}
-	if c.UserBase == "" {
-		return fmt.Errorf("%w: user base is required", ErrConfig)
+	if NormalizeDN(c.UserBase) == "" {
+		return fmt.Errorf("%w: a valid user base is required", ErrConfig)
 	}
 	if c.PageSize > math.MaxInt32 {
 		return fmt.Errorf("%w: page size exceeds the LDAP INTEGER range", ErrConfig)
 	}
-	for _, attr := range []string{c.LoginAttr, c.IDAttr, c.EmailAttr, c.ChangeAttr} {
+	for _, attr := range []string{c.LoginAttr, c.IDAttr, c.EmailAttr, c.DisplayNameAttr, c.MemberAttr, c.ChangeAttr} {
 		if !attributeDescription.MatchString(attr) {
 			return fmt.Errorf("%w: invalid attribute description %q", ErrConfig, attr)
 		}
 	}
+	if c.MemberValueAttr != "" && !ValidAttribute(c.MemberValueAttr) {
+		return fmt.Errorf("%w: invalid member value attribute", ErrConfig)
+	}
 	return c.validateFilters()
 }
 
-func (c Config) endpoint() (Endpoint, error) {
-	u, err := url.Parse(c.URL)
-	if err != nil || !isLDAPOrigin(u, c.URL) {
+// ParseEndpoint parses an LDAP origin and selects its transport. Plaintext
+// applies only to ldap://, allowing mixed lists with ldaps://.
+func ParseEndpoint(raw string, plaintext bool) (Endpoint, error) {
+	u, err := url.Parse(raw)
+	if err != nil || !isLDAPOrigin(u, raw) {
 		return Endpoint{}, fmt.Errorf("%w: URL must be an LDAP server origin", ErrConfig)
 	}
 
-	port, mode, err := c.endpointTransport(u)
+	port, mode, err := endpointTransport(u, plaintext)
 	if err != nil {
 		return Endpoint{}, err
 	}
@@ -157,7 +182,7 @@ func (c Config) endpoint() (Endpoint, error) {
 	if err != nil || n == 0 {
 		return Endpoint{}, fmt.Errorf("%w: invalid port", ErrConfig)
 	}
-	return Endpoint{Host: u.Hostname(), Address: net.JoinHostPort(u.Hostname(), port), Transport: mode}, nil
+	return Endpoint{URL: raw, Host: u.Hostname(), Address: net.JoinHostPort(u.Hostname(), port), Transport: mode}, nil
 }
 
 func paren(f string) string {
@@ -232,9 +257,6 @@ func (c Config) validateGroups() error {
 	switch c.Groups {
 	case GroupsMemberOf:
 	case GroupsNested:
-		if c.Schema == SchemaOpenLDAP {
-			return fmt.Errorf("%w: nested group lookup requires the AD matching rule", ErrConfig)
-		}
 	case GroupsSearch:
 		if c.GroupBase == "" {
 			return fmt.Errorf("%w: group search requires a group base", ErrConfig)
@@ -245,20 +267,17 @@ func (c Config) validateGroups() error {
 	return nil
 }
 
-func (c Config) endpointTransport(u *url.URL) (string, Transport, error) {
+func endpointTransport(u *url.URL, plaintext bool) (string, Transport, error) {
 	port, mode := u.Port(), TransportStartTLS
 	switch u.Scheme {
 	case "ldap":
 		if port == "" {
 			port = "389"
 		}
-		if c.Plaintext {
+		if plaintext {
 			mode = TransportPlaintext
 		}
 	case "ldaps":
-		if c.Plaintext {
-			return "", "", fmt.Errorf("%w: plaintext requires an ldap:// URL", ErrConfig)
-		}
 		if port == "" {
 			port = "636"
 		}
@@ -277,8 +296,8 @@ func (c Config) validateFilters() error {
 		if filter == "" {
 			continue
 		}
-		if _, err := goldap.CompileFilter(paren(filter)); err != nil {
-			return fmt.Errorf("%w: invalid search filter: %w", ErrConfig, err)
+		if !ValidFilter(filter) {
+			return fmt.Errorf("%w: invalid search filter", ErrConfig)
 		}
 	}
 	return nil
@@ -302,4 +321,13 @@ func setADDefaults(c *Config) {
 	if c.ActiveFilter == "" {
 		c.ActiveFilter = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
 	}
+}
+
+// ValidAttribute reports whether attr is an LDAP attribute description.
+func ValidAttribute(attr string) bool { return attributeDescription.MatchString(attr) }
+
+// ValidFilter reports whether filter is a syntactically valid LDAP search filter.
+func ValidFilter(filter string) bool {
+	_, err := goldap.CompileFilter(paren(filter))
+	return err == nil
 }

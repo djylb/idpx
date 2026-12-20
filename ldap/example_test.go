@@ -18,11 +18,11 @@ func Example() {
 	fake := ldaptest.New(
 		ldaptest.Entry{DN: "cn=lookup,dc=example", Password: "service-secret"},
 		ldaptest.Entry{DN: userDN, Password: "alice-secret", Attrs: map[string][]string{
-			objectClassAttr: {"inetOrgPerson"}, "uid": {"alice"}, "entryUUID": {"7d1c"}, "mail": {"alice@example.com"},
+			objectClassAttr: {"inetOrgPerson"}, uidAttr: {aliceLogin}, "entryUUID": {"7d1c"}, "mail": {"alice@example.com"},
 		}},
 	)
 	dir, err := ldap.New(ldap.Config{
-		URL:       "ldap://directory.example",
+		URLs:      []string{"ldap://directory.example"},
 		Plaintext: true,
 		Schema:    ldap.SchemaOpenLDAP,
 		BindDN:    "cn=lookup,dc=example",
@@ -48,9 +48,13 @@ func Example() {
 		fmt.Println(err)
 		return
 	}
-	found, ok, err := conn.FindLogin(ctx, "alice", nil)
-	if err != nil || !ok {
-		fmt.Println(ok, err)
+	found, err := conn.FindLogin(ctx, aliceLogin)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	if err := conn.Complete(ctx, found, nil); err != nil {
+		fmt.Println(err)
 		return
 	}
 	fmt.Println(found.DN, found.Subject, found.Email, found.Active)

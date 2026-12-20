@@ -22,15 +22,17 @@ import (
 )
 
 const (
-	usersBase = "ou=people,dc=example"
-	groupBase = "ou=groups,dc=example"
-	teamDN    = "cn=engineering," + groupBase
-	serviceDN = "cn=reader,dc=example"
+	aliceLogin = "alice"
+	uidAttr    = "uid"
+	usersBase  = "ou=people,dc=example"
+	groupBase  = "ou=groups,dc=example"
+	teamDN     = "cn=engineering," + groupBase
+	serviceDN  = "cn=reader,dc=example"
 )
 
 func user(login, stamp string, groups ...string) ldaptest.Entry {
 	attrs := map[string][]string{
-		objectClassAttr: {"inetOrgPerson"}, "uid": {login}, "entryUUID": {"uuid-" + login},
+		objectClassAttr: {"inetOrgPerson"}, uidAttr: {login}, "entryUUID": {"uuid-" + login},
 		"mail": {login + "@example.invalid"}, "modifyTimestamp": {stamp},
 	}
 	if len(groups) != 0 {
@@ -50,7 +52,7 @@ func allowEndpoint(context.Context, ldap.Endpoint) error { return nil }
 
 func fixtureConfig() ldap.Config {
 	return ldap.Config{
-		URL: "ldap://directory.example.invalid", Plaintext: true, Schema: ldap.SchemaOpenLDAP,
+		URLs: []string{"ldap://directory.example.invalid"}, Plaintext: true, Schema: ldap.SchemaOpenLDAP,
 		BindDN: serviceDN, UserBase: usersBase, ActiveFilter: "(!(employeeType=disabled))", PageSize: 2,
 	}
 }
@@ -92,7 +94,7 @@ func TestBindAndLookup(t *testing.T) {
 	for _, mode := range []ldap.GroupMode{ldap.GroupsMemberOf, ldap.GroupsNested, ldap.GroupsSearch} {
 		t.Run(string(mode), func(t *testing.T) {
 			t.Parallel()
-			alice := user("alice", "20261101000000Z", "CN=ENGINEERING,OU=GROUPS,DC=EXAMPLE")
+			alice := user(aliceLogin, "20261101000000Z", "CN=ENGINEERING,OU=GROUPS,DC=EXAMPLE")
 			bob := user("bob", "20261101000000Z")
 			bob.Attrs["employeeType"] = []string{"disabled"}
 			f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, alice, bob, group(teamDN, alice.DN))
@@ -117,40 +119,40 @@ func TestLookupEscapingAndUniqueness(t *testing.T) {
 	other := user("other", "")
 	third := user("third", "")
 	for _, other := range []ldaptest.Entry{other, third} {
-		other.Attrs["uid"] = []string{"normal"}
+		other.Attrs[uidAttr] = []string{"normal"}
 	}
 	literal := user("literal", "")
-	literal.Attrs["uid"] = []string{"*)(uid=*)"}
+	literal.Attrs[uidAttr] = []string{"*)(uid=*)"}
 	c := openFixture(t, fixtureConfig(), ldaptest.New(
 		ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, base, other, third, literal,
 	))
 	for _, query := range []string{"normal", "*)(uid=*"} {
-		if e, ok, err := c.FindLogin(t.Context(), query, nil); e != nil || ok || err != nil {
+		if e, ok, err := lookupLogin(t.Context(), c, query, nil); e != nil || ok || err != nil {
 			t.Fatalf("lookup %q got %v, %v, %v", query, e, ok, err)
 		}
 	}
-	if e, ok, err := c.FindLogin(t.Context(), "*)(uid=*)", nil); e == nil || !ok || err != nil || e.DN != literal.DN {
+	if e, ok, err := lookupLogin(t.Context(), c, "*)(uid=*)", nil); e == nil || !ok || err != nil || e.DN != literal.DN {
 		t.Fatalf("literal lookup got %v, %v, %v", e, ok, err)
 	}
 }
 
 func TestBinarySubject(t *testing.T) {
 	t.Parallel()
-	alice := user("alice", "")
+	alice := user(aliceLogin, "")
 	alice.Attrs["objectGUID"] = []string{"\x00\xff\x2a\x3f"}
 	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, alice)
 	cfg := fixtureConfig()
 	cfg.IDAttr = "OBJECTGUID"
 	c := openFixture(t, cfg, f)
-	e, ok, err := c.FindLogin(t.Context(), "alice", nil)
+	e, ok, err := lookupLogin(t.Context(), c, aliceLogin, nil)
 	if err != nil || !ok || e.Subject != "00ff2a3f" {
 		t.Fatalf("lookup got %v, %v, %v", e, ok, err)
 	}
-	got, ok, err := c.FindSubject(t.Context(), "00FF2A3F", nil)
+	got, ok, err := lookupSubject(t.Context(), c, "00FF2A3F", nil)
 	if err != nil || !ok || got.DN != e.DN {
 		t.Fatalf("binary lookup got %v, %v, %v", got, ok, err)
 	}
-	if got, ok, err := c.FindSubject(t.Context(), "not-hex", nil); got != nil || ok || err != nil {
+	if got, err := c.FindSubject(t.Context(), "not-hex"); got != nil || !errors.Is(err, ldap.ErrInvalidSubject) {
 		t.Fatalf("invalid binary lookup got %v, %v, %v", got, ok, err)
 	}
 }
@@ -216,16 +218,11 @@ func TestEndpointPolicy(t *testing.T) {
 func TestInvalidConfig(t *testing.T) {
 	t.Parallel()
 	cfg := fixtureConfig()
-	for _, url := range []string{"ldap://", "ldap://directory.example.invalid#x", "ldaps://directory.example.invalid", "ldap://user:secret@directory.example.invalid", "ldap://directory.example.invalid/dc=example"} {
-		cfg.URL = url
+	for _, url := range []string{"ldap://", "ldap://directory.example.invalid#x", "ldap://user:secret@directory.example.invalid", "ldap://directory.example.invalid/dc=example"} {
+		cfg.URLs = []string{url}
 		if _, err := ldap.New(cfg, serviceSecret, ldap.Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ldap.ErrConfig) {
 			t.Errorf("URL %q: %v", url, err)
 		}
-	}
-	cfg = fixtureConfig()
-	cfg.Groups = ldap.GroupsNested
-	if _, err := ldap.New(cfg, serviceSecret, ldap.Options{ValidateEndpoint: allowEndpoint}); !errors.Is(err, ldap.ErrConfig) {
-		t.Fatalf("OpenLDAP nested groups: %v", err)
 	}
 	cfg = fixtureConfig()
 	cfg.LoginAttr = "uid)(uid=*"
@@ -391,9 +388,9 @@ func TestCloseReturnsSocketErrorAndReleasesSlot(t *testing.T) {
 	}
 }
 
-func TestSearchIgnoresContinuationReferences(t *testing.T) {
+func TestSearchRejectsContinuationReferences(t *testing.T) {
 	t.Parallel()
-	alice := user("alice", "")
+	alice := user(aliceLogin, "")
 	f := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, alice)
 	f.SetReference("ldap://other.example.invalid/ou=people,dc=example")
 	t.Cleanup(f.Wait)
@@ -409,9 +406,9 @@ func TestSearchIgnoresContinuationReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := connectService(t, dir)
-	assertReferenceLookups(t, c, alice.DN)
+	assertReferenceLookups(t, c)
 	pulled, err := c.Pull(t.Context(), ldap.PullOptions{})
-	if err != nil || len(pulled.Entries) != 1 || pulled.Entries[0].DN != alice.DN {
+	if !errors.Is(err, ldap.ErrReferral) || len(pulled.Entries) != 0 {
 		t.Fatalf("paged entries alongside reference = %+v, %v", pulled, err)
 	}
 	if !slices.Equal(destinations, []string{"directory.example.invalid"}) {
@@ -485,7 +482,7 @@ func assertSecureTransport(t *testing.T, mode ldap.Transport, expired bool, now 
 	cfg.Plaintext, cfg.CAPEM, cfg.ServerName = false, ca, "certificate.example.invalid"
 	dial := f.Dial
 	if mode == ldap.TransportLDAPS {
-		cfg.URL = "ldaps://directory.example.invalid"
+		cfg.URLs = []string{"ldaps://directory.example.invalid"}
 		dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
 			if addr != "directory.example.invalid:636" {
 				t.Errorf("LDAPS address %q", addr)
@@ -554,14 +551,14 @@ func interruptRequest(t *testing.T, c *ldap.Conn, cancel context.CancelFunc, res
 	}
 }
 
-func assertReferenceLookups(t *testing.T, c *ldap.Conn, dn string) {
+func assertReferenceLookups(t *testing.T, c *ldap.Conn) {
 	t.Helper()
-	entry, found, err := c.FindLogin(t.Context(), "alice", nil)
-	if err != nil || !found || entry.DN != dn {
+	entry, found, err := lookupLogin(t.Context(), c, aliceLogin, nil)
+	if !errors.Is(err, ldap.ErrReferral) || found || entry != nil {
 		t.Fatalf("entry alongside reference = %+v, %t, %v", entry, found, err)
 	}
-	entry, found, err = c.FindLogin(t.Context(), "absent", nil)
-	if err != nil || found || entry != nil {
+	entry, found, err = lookupLogin(t.Context(), c, "absent", nil)
+	if !errors.Is(err, ldap.ErrReferral) || found || entry != nil {
 		t.Fatalf("reference only = %+v, %t, %v", entry, found, err)
 	}
 }
@@ -569,11 +566,11 @@ func assertReferenceLookups(t *testing.T, c *ldap.Conn, dn string) {
 func assertUserLookups(t *testing.T, c *ldap.Conn, dn string) {
 	t.Helper()
 	ctx := t.Context()
-	got, ok, err := c.FindLogin(ctx, "alice", []string{teamDN})
+	got, ok, err := lookupLogin(ctx, c, aliceLogin, []string{teamDN})
 	if err != nil || !ok {
 		t.Fatalf("lookup got %v, %v, %v", got, ok, err)
 	}
-	if got.DN != dn || got.Subject != "uuid-alice" || got.Login != "alice" ||
+	if got.DN != dn || got.Subject != "uuid-alice" || got.Login != aliceLogin ||
 		got.Email != "alice@example.invalid" || !got.Active || !slices.Equal(got.Groups, []string{teamDN}) {
 		t.Fatalf("user %+v", got)
 	}
@@ -583,8 +580,95 @@ func assertUserLookups(t *testing.T, c *ldap.Conn, dn string) {
 func assertInactiveUserLookup(t *testing.T, c *ldap.Conn) {
 	t.Helper()
 	ctx := t.Context()
-	got, ok, err := c.FindSubject(ctx, "uuid-bob", []string{teamDN})
+	got, ok, err := lookupSubject(ctx, c, "uuid-bob", []string{teamDN})
 	if err != nil || !ok || got.Active || len(got.Groups) != 0 {
 		t.Fatalf("inactive user got %v, %v, %v", got, ok, err)
+	}
+}
+
+func lookupLogin(ctx context.Context, c *ldap.Conn, key string, groups []string) (*ldap.Entry, bool, error) {
+	entry, err := c.FindLogin(ctx, key)
+	return completeLookup(ctx, c, entry, groups, err)
+}
+
+func lookupSubject(ctx context.Context, c *ldap.Conn, key string, groups []string) (*ldap.Entry, bool, error) {
+	entry, err := c.FindSubject(ctx, key)
+	return completeLookup(ctx, c, entry, groups, err)
+}
+
+func completeLookup(ctx context.Context, c *ldap.Conn, entry *ldap.Entry, groups []string, err error) (*ldap.Entry, bool, error) {
+	if errors.Is(err, ldap.ErrCredentials) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if err := c.Complete(ctx, entry, groups); err != nil {
+		return nil, false, fmt.Errorf("complete lookup: %w", err)
+	}
+	return entry, true, nil
+}
+
+func TestOrderedDirectoryEndpoints(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		reachable   bool
+		startTLS    bool
+		primaryOnly bool
+		want        ldap.CodeError
+		attempts    []int
+	}{
+		{name: "fallback on dial", attempts: []int{0, 1}},
+		{name: "primary only", primaryOnly: true, want: ldap.ErrDialFailed, attempts: []int{0}},
+		{name: "wrong service credentials", reachable: true, want: ldap.ErrServiceCredentials, attempts: []int{0}},
+		{name: "StartTLS rejected", reachable: true, startTLS: true, want: ldap.ErrStartTLSFailed, attempts: []int{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := fixtureConfig()
+			cfg.URLs = []string{"ldap://primary.example.invalid", "ldap://replica.example.invalid"}
+			cfg.Plaintext = !tc.startTLS
+			primary := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "different"})
+			replica := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret})
+			t.Cleanup(primary.Wait)
+			t.Cleanup(replica.Wait)
+			var attempts []int
+			d, err := ldap.New(cfg, serviceSecret, ldap.Options{DialEndpoint: func(ctx context.Context, ep ldap.Endpoint) (net.Conn, error) {
+				attempts = append(attempts, ep.Index)
+				if ep.Index == 1 {
+					return replica.Dial(ctx, "tcp", ep.Address)
+				}
+				if tc.reachable {
+					return primary.Dial(ctx, "tcp", ep.Address)
+				}
+				return nil, errEndpointRefused
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := d.ConnectService(t.Context(), tc.primaryOnly)
+			if c != nil {
+				t.Cleanup(func() { _ = c.Close() })
+			}
+			if !slices.Equal(attempts, tc.attempts) {
+				t.Fatalf("attempts = %v, want %v", attempts, tc.attempts)
+			}
+			assertEndpoint(t, c, err, cfg.URLs, tc.want)
+		})
+	}
+}
+
+func assertEndpoint(t *testing.T, c *ldap.Conn, err error, urls []string, want ldap.CodeError) {
+	t.Helper()
+	if want == "" {
+		if err != nil || c == nil || c.Endpoint().URL != urls[1] || c.Endpoint().Index != 1 {
+			t.Fatalf("replica connection = %+v, %v", c, err)
+		}
+		return
+	}
+	detail, ok := errors.AsType[*ldap.Error](err)
+	if c != nil || !errors.Is(err, want) || !ok || detail.Endpoint.URL != urls[0] {
+		t.Fatalf("primary connection = %+v, %v", c, err)
 	}
 }

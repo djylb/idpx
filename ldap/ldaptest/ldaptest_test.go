@@ -28,7 +28,7 @@ func TestServeOverTCP(t *testing.T) {
 	t.Cleanup(func() { _ = l.Close() })
 	go srv.Serve(l)
 
-	dir, err := ldap.New(ldap.Config{URL: "ldap://" + l.Addr().String(), Plaintext: true, Schema: ldap.SchemaOpenLDAP,
+	dir, err := ldap.New(ldap.Config{URLs: []string{"ldap://" + l.Addr().String()}, Plaintext: true, Schema: ldap.SchemaOpenLDAP,
 		BindDN: serviceDN, UserBase: "ou=people,dc=x"}, "svcpw", ldap.Options{
 		ValidateEndpoint: func(_ context.Context, _ ldap.Endpoint) error { return nil },
 	})
@@ -43,9 +43,9 @@ func TestServeOverTCP(t *testing.T) {
 	if err := conn.BindService(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	e, ok, err := conn.FindLogin(t.Context(), "alice", nil)
-	if err != nil || !ok || e.Subject != "7d1c" {
-		t.Fatalf("FindLogin = %+v, %v, %v", e, ok, err)
+	e, err := conn.FindLogin(t.Context(), "alice")
+	if err != nil || e.Subject != "7d1c" {
+		t.Fatalf("FindLogin = %+v, %v", e, err)
 	}
 	assertFailedBind(t, srv, conn, e.DN)
 }
@@ -64,7 +64,7 @@ func TestFailSearch(t *testing.T) {
 	t.Parallel()
 	srv := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: "svcpw"})
 	srv.FailSearch(true)
-	dir, err := ldap.New(ldap.Config{URL: "ldap://directory.example", Plaintext: true, Schema: ldap.SchemaOpenLDAP,
+	dir, err := ldap.New(ldap.Config{URLs: []string{"ldap://directory.example"}, Plaintext: true, Schema: ldap.SchemaOpenLDAP,
 		BindDN: serviceDN, UserBase: "ou=people,dc=x"}, "svcpw", ldap.Options{
 		DialContext:      srv.Dial,
 		ValidateEndpoint: func(_ context.Context, _ ldap.Endpoint) error { return nil },
@@ -81,12 +81,12 @@ func TestFailSearch(t *testing.T) {
 	if err := conn.BindService(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := conn.FindLogin(t.Context(), "alice", nil); err == nil {
+	if _, err := conn.FindLogin(t.Context(), "alice"); err == nil {
 		t.Fatal("search succeeded while failing")
 	}
 	srv.FailSearch(false)
-	if _, ok, err := conn.FindLogin(t.Context(), "alice", nil); err != nil || ok {
-		t.Fatalf("after recovery: %v, %v", ok, err)
+	if _, err := conn.FindLogin(t.Context(), "alice"); !errors.Is(err, ldap.ErrUserNotFound) {
+		t.Fatalf("after recovery: %v", err)
 	}
 }
 

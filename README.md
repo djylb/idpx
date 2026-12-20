@@ -123,7 +123,7 @@ Use named fields when constructing an `ldap.Config`, as in this example.
 
 ```go
 dir, err := ldap.New(ldap.Config{
-    URL:      "ldaps://directory.example",
+    URLs:     []string{"ldaps://directory.example"},
     Schema:   ldap.SchemaOpenLDAP,
     BindDN:   "cn=lookup,dc=example",
     UserBase: "ou=people,dc=example",
@@ -132,63 +132,58 @@ if err != nil {
     return err
 }
 
-conn, err := dir.Connect(ctx)
+conn, err := dir.ConnectService(ctx, false)
 if err != nil {
     return err
 }
 defer conn.Close()
 
-if err := conn.BindService(ctx); err != nil {
-    return err
-}
-entry, found, err := conn.FindLogin(ctx, login, nil)
+entry, err := conn.FindLogin(ctx, login)
 if err != nil {
     return err
 }
-if !found || !entry.Active {
+if err := conn.Complete(ctx, entry, nil); err != nil {
+    return err
+}
+if !entry.Active {
     return ldap.ErrCredentials
 }
 return conn.BindUser(ctx, entry.DN, password)
 ```
 
+- The directory tries URLs in order after a dial failure. TLS, bind, and
+  search failures stop the operation at the connected server. Use
+  `Conn.Endpoint()` to identify it and pass `true` to `ConnectService` for
+  reconciliation against the first URL only.
 - `ldap://` uses StartTLS by default and `ldaps://` negotiates TLS before
-  LDAP. For plaintext, set `Config.Plaintext` and supply
-  `Options.ValidateEndpoint` to explicitly approve the destination before
-  any dial. An injected `Options.DialContext` can apply policy to resolved
-  addresses. `Options.Now` affects only TLS verification.
-- `Options.MaxConns` limits the number of concurrent connections per `Dir`.
-  Each `Connect` opens a fresh connection and holds its slot until `Close`.
-  A `Dir` supports concurrent calls. Use bind, lookup and pull operations serially on a
-  single `Conn`. `Close` is idempotent, returns the socket close error if
-  one occurs, and can interrupt a concurrent operation. Cancellation or a
-  deadline during an in-flight request closes the session. A successful user
-  bind changes the session identity.
-- `FindSubject` uses the configured identity attribute. For a binary identity
-  attribute, set `BinaryID` and pass the hexadecimal subject returned in
-  `Entry.Subject`. Active Directory's `objectGUID` selects this mode
-  automatically. `Conn.TLSState` exposes the negotiated TLS connection state.
-- After a service bind, `Pull(ctx, ldap.PullOptions{...})` reads users page by
-  page. Leave `Since` empty for a full read or set it to
-  `ldap.Since(previousCursor)` for an incremental read with overlap. Set
-  `Groups: true` to include membership. Nested and group-search pulls enumerate
-  groups under `Config.GroupBase`. An optional `OnPhase` callback runs
-  synchronously just before each applicable phase in order. `PhaseUsers` is
-  the user read, `PhaseActive` applies any active filter to returned users, and
-  `PhaseGroups` performs additional nested or group-side membership searches.
-  Direct `memberOf` attributes are read during `PhaseUsers`.
-- An unsuccessful pull returns no entries. The caller decides when to commit
-  the cursor, how to schedule reads and how to interpret absent users. The
-  incremental bound applies to user change times. Plan full reads when
-  membership changes may leave user timestamps unchanged.
-- Group-search presets use `(objectClass=group)` for AD and
-  `(objectClass=groupOfNames)` for OpenLDAP. Group-side membership uses the
-  `member` attribute. OpenLDAP `groupOfUniqueNames` and `uniqueMember` are
-  currently unsupported. Nested matching needs the AD matching rule and is
-  rejected with the OpenLDAP preset. Returned group DNs are parsed,
-  case-folded and serialized in normalized LDAP syntax.
-- Searches use local results and ignore continuation references
-  (`SearchResultReference`). Search errors returned in the final LDAP result
-  still apply.
+  LDAP. For plaintext, set `Config.Plaintext` and supply an endpoint policy
+  through `Options.ValidateEndpoint` or `Options.DialEndpoint`. A custom
+  dialer can apply policy to resolved addresses. `Options.Now` affects only
+  TLS verification. Use `Conn.TLSState` to inspect the negotiated state.
+- `Options.MaxConns` limits concurrent connections per directory. Each
+  connection reserves a slot until closed. Call bind, lookup, and pull
+  serially on a connection. Close is idempotent and may interrupt a
+  concurrent operation. A canceled in-flight request closes the session.
+- `FindLogin` and `FindSubject` look up one entry and its display name.
+  `Complete` adds the active state and groups on the same service session.
+  This supports previews without a user password. A binary subject uses
+  the hexadecimal form returned in `Entry.Subject` (automatic for
+  `objectGUID`). Match specific failures with `errors.Is` and a `ldap.CodeError`,
+  or get the endpoint and code with `errors.As` and `*ldap.Error`.
+- `Pull` reads all users or, with `ldap.Since(previousCursor)`, only users
+  changed since the overlap window. It uses paging when the directory
+  advertises it. With `Groups: true` it reads group membership, including
+  AD range continuations. Group search defaults to `member` with user DNs.
+  For POSIX groups set `GroupFilter` to `(objectClass=posixGroup)`,
+  `MemberAttr` to `memberUid` and `MemberValueAttr` to `uid`. Explicit values
+  compare exactly. Returned group DNs are normalized and case-folded.
+  Nested membership requires the AD matching rule. Supply candidate group
+  DNs to restrict the checks or configure a group base to enumerate them.
+- Subtree searches request Domain Scope when advertised and exclude known
+  AD infrastructure naming contexts below the default domain. Other
+  continuations and limits fail the read. A failed pull returns neither
+  entries nor a cursor. Schedule full reads where membership changes can
+  leave user timestamps unchanged.
 
 ## Device authorization
 
@@ -293,11 +288,12 @@ p.SetClaims(map[string]any{"iss": p.URL(), "aud": "web", "sub": "u1" /* ... */})
 
 `ldaptest.Server` answers simple bind, subtree and base searches with and,
 or, not, equality, ordering, presence and extensible-match filters, RFC 2696
-paging, AD member ranges (`SetMemberRange`), search result references
-(`SetReference`), StartTLS (`SetStartTLS`) and unbind. Serve a `net.Listener`
+paging, AD membership ranges, search references and StartTLS. Use
+`SetRootDSE` to configure supported controls and Domain Scope behavior
+and `SetReferences` to supply result continuations. Serve a `net.Listener`
 with `Serve`, one connection with `ServeConn`, or hand an in-memory
 connection to the client through `Dial` and `DialTLS`. `Binds` and `Pages`
-count requests; `FailSearch` and `FailPage` inject a busy result.
+count requests. `FailSearch` and `FailPage` inject a busy result.
 
 ```go
 srv := ldaptest.New(ldaptest.Entry{DN: "cn=svc,dc=example", Password: "pw"})
@@ -315,7 +311,7 @@ different packages have the same category and distinct sentinel values.
 | `ErrConfig` | LDAP and OIDC | Invalid configuration or arguments, including LDAP endpoint policy rejection |
 | `ErrUnavailable` | LDAP and OIDC | Network failure, unavailable service or connection, temporary provider failure, timeout or cancellation |
 | `ErrProviderResponse` | LDAP and OIDC | Malformed or unsupported provider data, or another unexpected provider result |
-| `ErrCredentials` | LDAP | Empty user credentials or credentials rejected by a bind |
+| `ErrCredentials` | LDAP | No unique matching user, empty user credentials, or a rejected user bind |
 | `ErrAuthorization` | OIDC | OAuth authorization rejected by the provider, including a denied code exchange or UserInfo request |
 | `ErrInvalidToken` | OIDC | Signature or token claims failed verification |
 

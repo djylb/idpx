@@ -61,26 +61,30 @@ type Entry struct {
 	Password string
 }
 
-// Server is the directory. Set, SetMemberRange, SetStartTLS, SetReference,
-// FailSearch and FailPage may be called while connections are being served.
+// Server is an in-memory directory. Configure responses before serving requests
+// or use its synchronized setters while it is serving.
 type Server struct {
 	// binds counts bind requests by DN (lower case).
-	binds     map[string]int
-	tls       *tls.Config
-	reference string
-	entries   []Entry
-	wg        sync.WaitGroup
-	mu        sync.Mutex
-	// pages counts the paged search requests answered.
-	pages       int
-	memberLimit int
-	failPage    int
-	fail        bool
+	binds              map[string]int
+	tls                *tls.Config
+	rootDSE            map[string][]string
+	references         []string
+	entries            []Entry
+	wg                 sync.WaitGroup
+	pages              int
+	domainScoped       int
+	memberLimit        int
+	searchLimit        int
+	failPage           int
+	mu                 sync.Mutex
+	honorDomainScope   bool
+	omitPagingResponse bool
+	fail               bool
 }
 
 // New makes a server holding entries.
 func New(entries ...Entry) *Server {
-	return &Server{entries: entries, binds: make(map[string]int)}
+	return &Server{entries: entries, binds: make(map[string]int), rootDSE: map[string][]string{"supportedControl": {pagingOID}}}
 }
 
 // Set replaces the entries.
@@ -112,6 +116,21 @@ func (s *Server) SetMemberRange(size int) {
 	s.mu.Unlock()
 }
 
+// SetSearchLimit truncates unpaged subtree searches and returns sizeLimitExceeded.
+func (s *Server) SetSearchLimit(size int) {
+	s.mu.Lock()
+	s.searchLimit = size
+	s.mu.Unlock()
+}
+
+// OmitPagingResponse simulates a server that advertises paging but returns
+// a truncated result without the requested response control.
+func (s *Server) OmitPagingResponse(on bool) {
+	s.mu.Lock()
+	s.omitPagingResponse = on
+	s.mu.Unlock()
+}
+
 // FailSearch makes every later search answer busy (on) or work again.
 func (s *Server) FailSearch(on bool) {
 	s.mu.Lock()
@@ -135,12 +154,34 @@ func (s *Server) SetStartTLS(cfg *tls.Config) {
 	s.mu.Unlock()
 }
 
-// SetReference appends a search result reference with uri to every search
-// response. An empty uri turns it off.
+// SetReference appends a search continuation to every subtree search.
 func (s *Server) SetReference(uri string) {
+	if uri == "" {
+		s.SetReferences()
+		return
+	}
+	s.SetReferences(uri)
+}
+
+// SetReferences sets the continuation URIs returned by subtree searches.
+func (s *Server) SetReferences(uris ...string) {
 	s.mu.Lock()
-	s.reference = uri
+	s.references = append([]string(nil), uris...)
 	s.mu.Unlock()
+}
+
+// SetRootDSE supplies Root DSE attributes, including supportedControl.
+func (s *Server) SetRootDSE(attrs map[string][]string, honorDomainScope bool) {
+	s.mu.Lock()
+	s.rootDSE, s.honorDomainScope = attrs, honorDomainScope
+	s.mu.Unlock()
+}
+
+// DomainScoped returns the number of searches with the Domain Scope control.
+func (s *Server) DomainScoped() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.domainScoped
 }
 
 // Serve accepts connections on l until Accept fails.
@@ -268,16 +309,13 @@ func (s *Server) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
 	base := strings.ToLower(str(req.Children[0]))
 	scope, _ := req.Children[1].Value.(int64)
 	filter := req.Children[6]
-	out, found, reference := s.matchingEntries(id, req, base, scope, filter)
+	out, found, references := s.matchingEntries(id, req, base, scope, filter, ctrls)
 	code := int64(goldap.LDAPResultSuccess)
 	if !found && scope == goldap.ScopeBaseObject {
 		code = goldap.LDAPResultNoSuchObject
 	}
-	done := result(id, goldap.ApplicationSearchResultDone, code, "")
-	if paged {
-		out = applyPaging(done, out, pageSize, cookie)
-	}
-	if reference != "" {
+	out, done := s.searchResult(id, out, code, scope, paged, pageSize, cookie)
+	for _, reference := range references {
 		p := envelope(id)
 		r := ber.Encode(ber.ClassApplication, ber.TypeConstructed, goldap.ApplicationSearchResultReference, nil, "SearchResultReference")
 		r.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString,
@@ -286,6 +324,23 @@ func (s *Server) search(id any, req, ctrls *ber.Packet) []*ber.Packet {
 		out = append(out, p)
 	}
 	return append(out, done)
+}
+
+func (s *Server) searchResult(id any, out []*ber.Packet, code, scope int64, paged bool, pageSize int, cookie string) ([]*ber.Packet, *ber.Packet) {
+	s.mu.Lock()
+	searchLimit, omitPaging := s.searchLimit, s.omitPagingResponse
+	s.mu.Unlock()
+	if !paged && scope == goldap.ScopeWholeSubtree && searchLimit > 0 && len(out) > searchLimit {
+		out, code = out[:searchLimit], goldap.LDAPResultSizeLimitExceeded
+	}
+	done := result(id, goldap.ApplicationSearchResultDone, code, "")
+	switch {
+	case paged && omitPaging:
+		out = out[:min(pageSize, len(out))]
+	case paged:
+		out = applyPaging(done, out, pageSize, cookie)
+	}
+	return out, done
 }
 
 func appendAttr(attrs *ber.Packet, key string, vs []string) {
@@ -300,19 +355,20 @@ func appendAttr(attrs *ber.Packet, key string, vs []string) {
 }
 
 // appendMemberRange answers like Active Directory: only a request naming
-// member or member;range=N-* returns the attribute, in ranges of limit.
+// the attribute or attribute;range=N-* returns the attribute, in ranges of limit.
 func appendMemberRange(attrs, requested *ber.Packet, key string, vs []string, limit int) {
 	for _, a := range requested.Children {
 		name := strings.ToLower(str(a))
+		attr := strings.ToLower(key)
 		start := 0
-		if name == "member" {
+		if name == attr {
 			if len(vs) <= limit {
 				appendAttr(attrs, key, vs)
 				return
 			}
 			appendAttr(attrs, key, nil)
 		} else {
-			bounds, ok := strings.CutPrefix(name, "member;range=")
+			bounds, ok := strings.CutPrefix(name, attr+";range=")
 			if !ok {
 				continue
 			}
@@ -443,7 +499,7 @@ func searchEntry(id any, e Entry, requested *ber.Packet, memberLimit int) *ber.P
 	r.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, e.DN, "dn"))
 	attrs := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "attrs")
 	for k, vs := range e.Attrs {
-		if memberLimit > 0 && strings.EqualFold(k, "member") {
+		if memberLimit > 0 && (strings.EqualFold(k, "member") || strings.EqualFold(k, "memberOf")) {
 			appendMemberRange(attrs, requested, k, vs, memberLimit)
 		} else {
 			appendAttr(attrs, k, vs)
@@ -498,12 +554,26 @@ func (s *Server) searchFails(paged bool) bool {
 	return failing
 }
 
-func (s *Server) matchingEntries(id any, req *ber.Packet, base string, scope int64, filter *ber.Packet) ([]*ber.Packet, bool, string) {
+func (s *Server) matchingEntries(id any, req *ber.Packet, base string, scope int64, filter, ctrls *ber.Packet) ([]*ber.Packet, bool, []string) {
 	var out []*ber.Packet
 	s.mu.Lock()
 	entries := append([]Entry(nil), s.entries...)
-	memberLimit, reference := s.memberLimit, s.reference
+	memberLimit, root := s.memberLimit, s.rootDSE
+	var references []string
+	if scope == goldap.ScopeWholeSubtree {
+		if hasControl(ctrls, "1.2.840.113556.1.4.1339") {
+			s.domainScoped++
+			if !s.honorDomainScope {
+				references = s.references
+			}
+		} else {
+			references = s.references
+		}
+	}
 	s.mu.Unlock()
+	if base == "" && scope == goldap.ScopeBaseObject {
+		return []*ber.Packet{searchEntry(id, Entry{Attrs: root}, req.Children[7], 0)}, true, nil
+	}
 	found := false
 	for _, e := range entries {
 		in := inScope(e.DN, base, scope)
@@ -515,7 +585,7 @@ func (s *Server) matchingEntries(id any, req *ber.Packet, base string, scope int
 		}
 		out = append(out, searchEntry(id, e, req.Children[7], memberLimit))
 	}
-	return out, found, reference
+	return out, found, references
 }
 
 func matchExtensible(e Entry, f *ber.Packet) bool {
@@ -536,4 +606,15 @@ func matchEquality(e Entry, f *ber.Packet) bool {
 		return false
 	}
 	return has(e, str(f.Children[0]), f.Children[1].Data.String())
+}
+
+func hasControl(ctrls *ber.Packet, oid string) bool {
+	if ctrls != nil {
+		for _, c := range ctrls.Children {
+			if len(c.Children) > 0 && str(c.Children[0]) == oid {
+				return true
+			}
+		}
+	}
+	return false
 }
