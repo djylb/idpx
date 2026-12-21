@@ -32,11 +32,13 @@ func (c *Conn) directoryCapabilities(ctx context.Context) (*capabilities, error)
 		return nil, err
 	}
 	caps := &capabilities{}
-	if res != nil && len(res.Referrals) > 0 {
-		return nil, failure(ErrReferral, ErrProviderResponse, nil)
-	}
-	if err == nil && len(res.Entries) == 1 {
-		caps.readRootDSE(res.Entries[0])
+	if res != nil {
+		if len(res.Referrals) > 0 {
+			return nil, failure(ErrReferral, ErrProviderResponse, nil)
+		}
+		if err == nil && len(res.Entries) == 1 {
+			caps.readRootDSE(res.Entries[0])
+		}
 	}
 	s.capabilities = caps
 	return caps, nil

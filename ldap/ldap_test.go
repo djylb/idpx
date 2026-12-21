@@ -459,12 +459,12 @@ func assertUserBinds(t *testing.T, c *ldap.Conn, f *ldaptest.Server, dn string) 
 	if err := c.BindUser(ctx, dn, userSecret); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.BindUser(ctx, dn, "bad"); !errors.Is(err, ldap.ErrCredentials) {
+	if err := c.BindUser(ctx, dn, "bad"); !errors.Is(err, ldap.ErrCredentials) || !errors.Is(err, ldap.ErrUserCredentials) {
 		t.Fatalf("bad password: %v", err)
 	}
 	binds := f.Binds(dn)
 	for _, pair := range [][2]string{{dn, ""}, {"", userSecret}, {" ", userSecret}} {
-		if err := c.BindUser(ctx, pair[0], pair[1]); !errors.Is(err, ldap.ErrCredentials) {
+		if err := c.BindUser(ctx, pair[0], pair[1]); !errors.Is(err, ldap.ErrCredentials) || !errors.Is(err, ldap.ErrEmptyBind) {
 			t.Fatalf("empty credentials: %v", err)
 		}
 	}

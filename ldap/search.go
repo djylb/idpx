@@ -72,7 +72,7 @@ func (c *Conn) find(ctx context.Context, attr, escapedValue string) (*Entry, err
 	if err != nil {
 		return nil, err
 	}
-	if len(res.Entries) == 0 {
+	if res == nil || len(res.Entries) == 0 {
 		return nil, failure(ErrUserNotFound, ErrCredentials, nil)
 	}
 	entry, err := userEntry(cfg, res.Entries[0], true)

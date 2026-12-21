@@ -179,7 +179,10 @@ func TestPullRejectsContinuationReference(t *testing.T) {
 	f.SetReference("ldap://directory.example.invalid/ou=delegated,dc=example")
 	c := openFixture(t, fixtureConfig(), f)
 	got, err := c.Pull(t.Context(), ldap.PullOptions{})
-	if err == nil || len(got.Entries) != 0 || got.Cursor != "" {
+	if err == nil {
+		t.Fatalf("incomplete pull = %+v, want error", got)
+	}
+	if len(got.Entries) != 0 || got.Cursor != "" {
 		t.Fatalf("incomplete pull = %+v, %v", got, err)
 	}
 }

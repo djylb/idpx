@@ -379,14 +379,17 @@ func (c *Conn) BindService(ctx context.Context) error {
 }
 
 // BindUser binds as the user identified by dn. Empty credentials and
-// invalid passwords return an error matching ErrCredentials. The bind changes the session
+// invalid passwords return an error matching ErrCredentials; the code
+// tells them apart (ErrEmptyBind, ErrUserCredentials). The bind changes the session
 // identity, so use a fresh session for another user's credentials.
 func (c *Conn) BindUser(ctx context.Context, dn, password string) error {
 	if err := ctx.Err(); err != nil {
 		return unavailable(err)
 	}
+	// An empty password would be an unauthenticated bind, which many
+	// directories accept; refuse it before asking the directory.
 	if strings.TrimSpace(dn) == "" || password == "" {
-		return ErrCredentials
+		return failure(ErrEmptyBind, ErrCredentials, nil)
 	}
 	err := c.request(ctx, func(lc *goldap.Conn) error {
 		c.session.capabilities = nil
