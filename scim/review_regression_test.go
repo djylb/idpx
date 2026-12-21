@@ -12,6 +12,8 @@ import (
 	"github.com/djylb/idpx/scim/scimtest"
 )
 
+const reviewGroupName = "team"
+
 // Normal group updates must evaluate each operation against the resource
 // produced by the preceding operations in that same PATCH request.
 func TestReviewFilteredMemberRemovalFollowsEarlierSteps(t *testing.T) {
@@ -26,8 +28,9 @@ func TestReviewFilteredMemberRemovalFollowsEarlierSteps(t *testing.T) {
 		{"multiple_filtered_steps", `{"Operations":[{"op":"remove","path":"members[value sw \"a\"]"},{"op":"add","path":"members","value":[{"value":"a2"}]},{"op":"remove","path":"members[value sw \"a\"]"}]}`, []string{"b1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			d := new(scimtest.Directory)
-			g, err := d.CreateGroup(t.Context(), scim.GroupAttrs{DisplayName: "team", Members: []string{"a1", "b1"}})
+			g, err := d.CreateGroup(t.Context(), scim.GroupAttrs{DisplayName: reviewGroupName, Members: []string{"a1", "b1"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -71,43 +74,53 @@ func TestReviewEmptyEqualityReportsMatchingTotal(t *testing.T) {
 		}
 	}
 	h := &scim.Server{Directory: d}
+	const (
+		users  = "Users"
+		groups = "Groups"
+	)
 	for _, tc := range []struct {
 		collection, filter string
 		want               int
 	}{
-		{"Users", `id eq ""`, 0},
-		{"Users", `userName eq ""`, 0},
-		{"Users", `externalId eq ""`, 1},
-		{"Groups", `id eq ""`, 0},
-		{"Groups", `displayName eq ""`, 0},
-		{"Groups", `externalId eq ""`, 1},
+		{users, `id eq ""`, 0},
+		{users, `userName eq ""`, 0},
+		{users, `externalId eq ""`, 1},
+		{groups, `id eq ""`, 0},
+		{groups, `displayName eq ""`, 0},
+		{groups, `externalId eq ""`, 1},
 	} {
 		t.Run(tc.collection+"/"+tc.filter, func(t *testing.T) {
+			t.Parallel()
 			for _, count := range []string{"0", "1", "5"} {
-				query := url.Values{"filter": {tc.filter}, "count": {count}}
-				w := send(t, h, http.MethodGet, tc.collection+"?"+query.Encode(), "")
-				if w.Code != http.StatusOK {
-					t.Fatalf("GET: %d %s", w.Code, w.Body)
-				}
-				var out struct {
-					Total     int `json:"totalResults"`
-					Resources []json.RawMessage
-				}
-				if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-					t.Fatal(err)
-				}
-				if out.Total != tc.want {
-					t.Errorf("count=%s: total=%d, want %d", count, out.Total, tc.want)
-				}
-				wantItems := tc.want
-				if count == "0" {
-					wantItems = 0
-				}
-				if len(out.Resources) != wantItems {
-					t.Errorf("count=%s: resources=%d, want %d", count, len(out.Resources), wantItems)
-				}
+				checkReviewMatchingTotal(t, h, tc.collection, tc.filter, count, tc.want)
 			}
 		})
+	}
+}
+
+func checkReviewMatchingTotal(t *testing.T, h *scim.Server, collection, filter, count string, want int) {
+	t.Helper()
+	query := url.Values{"filter": {filter}, "count": {count}}
+	w := send(t, h, http.MethodGet, collection+"?"+query.Encode(), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET: %d %s", w.Code, w.Body)
+	}
+	var out struct {
+		Total     int               `json:"totalResults"`
+		Resources []json.RawMessage `json:"resources"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Total != want {
+		t.Errorf("count=%s: total=%d, want %d", count, out.Total, want)
+	}
+	wantItems := want
+	if count == "0" {
+		wantItems = 0
+	}
+	if len(out.Resources) != wantItems {
+		t.Errorf("count=%s: resources=%d, want %d", count, len(out.Resources), wantItems)
 	}
 }
 
@@ -117,7 +130,7 @@ func TestReviewFilteredPatchErrorKeepsOriginalMembers(t *testing.T) {
 	t.Parallel()
 	d, h := newServer()
 	original := []string{"a1", "b1"}
-	d.groups["g"] = scim.Group{ID: "g", GroupAttrs: scim.GroupAttrs{DisplayName: "team", Members: original}}
+	d.groups["g"] = scim.Group{ID: "g", GroupAttrs: scim.GroupAttrs{DisplayName: reviewGroupName, Members: original}}
 	code, _ := do(t, h, http.MethodPatch, "Groups/g", `{"Operations":[{"op":"remove","path":"members[value sw \"a\"]"},{"op":"replace","path":"displayName","value":""}]}`)
 	if code != http.StatusBadRequest {
 		t.Fatalf("status = %d", code)
@@ -134,7 +147,7 @@ func FuzzReviewFilteredPatchSequence(f *testing.F) {
 	f.Add(uint8(2), true)
 	f.Fuzz(func(t *testing.T, n uint8, replace bool) {
 		d := new(scimtest.Directory)
-		g, err := d.CreateGroup(t.Context(), scim.GroupAttrs{DisplayName: "team", Members: []string{"keep"}})
+		g, err := d.CreateGroup(t.Context(), scim.GroupAttrs{DisplayName: reviewGroupName, Members: []string{"keep"}})
 		if err != nil {
 			t.Fatal(err)
 		}

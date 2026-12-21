@@ -1068,17 +1068,9 @@ func (q *req) groupSteps(request []patchOp, read func() (*Group, error)) ([]Grou
 			badOp(q.w)
 			return nil, false
 		}
-		var keys []string
-		var vals map[string]json.RawMessage
-		if o.Path == "" {
-			// a whole-resource value: each attribute is a step (§3.5.2)
-			if verb == OpRemove || json.Unmarshal(o.Value, &vals) != nil {
-				fail(q.w, http.StatusBadRequest, TypeInvalidValue, "value is not an object")
-				return nil, false
-			}
-			keys = sortedKeys(vals)
-		} else {
-			keys, vals = []string{o.Path}, map[string]json.RawMessage{o.Path: o.Value}
+		keys, vals, ok := q.groupPatchAttrs(o, verb)
+		if !ok {
+			return nil, false
 		}
 		for _, k := range keys {
 			p, err := parsePath(k, SchemaGroup)
@@ -1098,6 +1090,19 @@ func (q *req) groupSteps(request []patchOp, read func() (*Group, error)) ([]Grou
 		}
 	}
 	return ops, true
+}
+
+func (q *req) groupPatchAttrs(o patchOp, verb OpKind) ([]string, map[string]json.RawMessage, bool) {
+	if o.Path != "" {
+		return []string{o.Path}, map[string]json.RawMessage{o.Path: o.Value}, true
+	}
+	// A whole-resource value supplies one step per attribute (§3.5.2).
+	var vals map[string]json.RawMessage
+	if verb == OpRemove || json.Unmarshal(o.Value, &vals) != nil {
+		fail(q.w, http.StatusBadRequest, TypeInvalidValue, "value is not an object")
+		return nil, nil, false
+	}
+	return sortedKeys(vals), vals, true
 }
 
 // projectMembers applies completed steps to a private preview. The Directory

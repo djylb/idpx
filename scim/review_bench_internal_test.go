@@ -7,17 +7,19 @@ import (
 
 // This measures operation translation independently of transport or storage.
 func BenchmarkReviewSCIMGroupSteps(b *testing.B) {
-	cases := []struct{ name, body string }{
-		{"add_only", `{"Operations":[{"op":"add","path":"members","value":[{"value":"a2"}]}]}`},
-		{"filtered_only", `{"Operations":[{"op":"remove","path":"members[value sw \"a\"]"}]}`},
-		{"add_then_filtered", `{"Operations":[{"op":"add","path":"members","value":[{"value":"a2"}]},{"op":"remove","path":"members[value sw \"a\"]"}]}`},
+	add := patchOp{Op: "add", Path: "members", Value: json.RawMessage(`[{"value":"a2"}]`)}
+	filtered := patchOp{Op: "remove", Path: `members[value sw "a"]`}
+	cases := []struct {
+		name string
+		ops  []patchOp
+	}{
+		{"add_only", []patchOp{add}},
+		{"filtered_only", []patchOp{filtered}},
+		{"add_then_filtered", []patchOp{add, filtered}},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
-			var pb patchBody
-			if err := json.Unmarshal([]byte(tc.body), &pb); err != nil {
-				b.Fatal(err)
-			}
+			pb := patchBody{Operations: tc.ops}
 			g := &Group{ID: "group", GroupAttrs: GroupAttrs{DisplayName: "team", Members: []string{"a1", "b1", "a3", "b3"}}}
 			q := new(req)
 			read := func() (*Group, error) { return g, nil }
