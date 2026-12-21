@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -182,7 +183,7 @@ func TestPullRejectsContinuationReference(t *testing.T) {
 	if err == nil {
 		t.Fatalf("incomplete pull = %+v, want error", got)
 	}
-	if len(got.Entries) != 0 || got.Cursor != "" {
+	if !reflect.DeepEqual(got, ldap.Pulled{}) {
 		t.Fatalf("incomplete pull = %+v, %v", got, err)
 	}
 }
