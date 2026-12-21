@@ -1012,7 +1012,7 @@ func (q *req) groupForUpdate(ctx context.Context, id string, current *Group) (*G
 // patchGroup turns the PATCH operations into update steps in their
 // order and sends them as one UpdateGroup; a bad operation sends none.
 // A members remove by a filter other than value equality resolves the
-// filter against the members read before the update.
+// filter against the members after earlier operations in this PATCH.
 func (q *req) patchGroup(ctx context.Context, id string) {
 	var pb patchBody
 	if !q.body(&pb) {
@@ -1048,6 +1048,20 @@ func (q *req) patchGroup(ctx context.Context, id string) {
 
 func (q *req) groupSteps(request []patchOp, read func() (*Group, error)) ([]GroupOp, bool) {
 	var ops []GroupOp
+	var current *Group
+	readCurrent := func() (*Group, error) {
+		if current == nil {
+			g, err := read()
+			if err != nil {
+				return nil, err
+			}
+			preview := *g
+			preview.Members = slices.Clone(g.Members)
+			projectMembers(&preview, ops)
+			current = &preview
+		}
+		return current, nil
+	}
 	for _, o := range request {
 		verb, ok := patchVerb(o.Op)
 		if !ok {
@@ -1072,15 +1086,42 @@ func (q *req) groupSteps(request []patchOp, read func() (*Group, error)) ([]Grou
 				WriteError(q.w, badPath(k))
 				return nil, false
 			}
-			st, e := groupStep(p, verb, vals[k], read)
+			st, e := groupStep(p, verb, vals[k], readCurrent)
 			if e != nil {
 				q.fail(e)
 				return nil, false
 			}
 			ops = append(ops, st...)
+			if current != nil {
+				projectMembers(current, st)
+			}
 		}
 	}
 	return ops, true
+}
+
+// projectMembers applies completed steps to a private preview. The Directory
+// still receives all steps together, so a later invalid operation writes nothing.
+func projectMembers(g *Group, ops []GroupOp) {
+	for _, op := range ops {
+		if op.Path != PathMembers {
+			continue
+		}
+		switch op.Op {
+		case OpReplace:
+			g.Members = slices.Clone(op.Members)
+		case OpAdd:
+			for _, id := range op.Members {
+				if !slices.Contains(g.Members, id) {
+					g.Members = append(g.Members, id)
+				}
+			}
+		case OpRemove:
+			g.Members = slices.DeleteFunc(g.Members, func(id string) bool {
+				return slices.Contains(op.Members, id)
+			})
+		}
+	}
 }
 
 // sortedKeys orders a whole-resource value's attributes: displayName

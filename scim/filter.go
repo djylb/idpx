@@ -370,7 +370,9 @@ func eqOf(n filter) (string, string, bool) {
 // whether n is that equality alone.
 func hint(n filter, indexed ...string) (string, string, bool) {
 	if a, v, ok := eqOf(n); ok {
-		if slices.Contains(indexed, a) {
+		// Empty query fields mean no restriction to Directory, not an
+		// equality on the empty string. Count those matches after filtering.
+		if v != "" && slices.Contains(indexed, a) {
 			return a, v, true
 		}
 		return "", "", false
