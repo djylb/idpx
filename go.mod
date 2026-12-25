@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/coreos/go-oidc/v3 v3.22.0
-	github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610
+	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f
 	github.com/go-asn1-ber/asn1-ber v1.5.8
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/go-ldap/ldap/v3 v3.4.15
