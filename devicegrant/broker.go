@@ -1,5 +1,9 @@
 // Package devicegrant coordinates in-memory device authorization and one-time
 // grant collection. The host authenticates the approver and issues the grant.
+//
+// Limit the rate of public requests to start and approve, keep codes and grants
+// out of logs, and let only an authenticated user look up a code. A restart of
+// the process ends all sessions.
 package devicegrant
 
 import (

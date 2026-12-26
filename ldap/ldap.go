@@ -1,5 +1,18 @@
 // Package ldap provides LDAPv3 directory connections, binds, user and
 // group lookups, and paged directory reads.
+//
+// A login takes these steps on one connection: Dir.Connect, Conn.BindService,
+// Conn.FindLogin, Conn.Complete, a check of Entry.Active, and Conn.BindUser
+// with the password of the user.
+//
+// The zero Config fits Active Directory. For groups of the class posixGroup set
+// GroupFilter to (objectClass=posixGroup), MemberAttr to memberUid and
+// MemberValueAttr to uid. Nested groups need the matching rule of Active
+// Directory.
+//
+// A change of a group can leave the change time of its members as it was. If you
+// read only changed users with PullOptions.Since, also read all of them from time
+// to time.
 package ldap
 
 import (

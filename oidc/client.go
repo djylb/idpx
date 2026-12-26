@@ -1,5 +1,13 @@
 // Package oidc implements OpenID Connect discovery, authorization code flow
 // with PKCE, token verification, UserInfo and back-channel logout.
+//
+// The issuer and every endpoint must use HTTPS, and redirects are not followed.
+// Tokens may be signed with RS256, RS384, RS512, PS256, ES256, ES384 or EdDSA.
+// Numbers in claims are json.Number values.
+//
+// Discovery documents and keys are cached for each issuer. When a refresh fails,
+// the last good copy stays in use for Options.StaleGrace after its expiry, so a
+// short outage of the provider does not stop logins.
 package oidc
 
 import (
