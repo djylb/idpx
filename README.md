@@ -67,7 +67,7 @@ Send the browser there. When it comes back to `RedirectURL`, compare the `state`
 with the saved one and exchange the `code`:
 
 ```go
-token, err := client.Exchange(ctx, cfg, "good-code", request)
+token, err := client.Exchange(ctx, cfg, code, request)
 if err != nil {
 	return err
 }
