@@ -68,7 +68,7 @@ type Options struct {
 	RootCAs      *x509.CertPool // Used when Config.CAPEM is empty.
 
 	// ValidateEndpoint runs for every connection, before dialing. It may
-	// enforce policy on any endpoint and is required for plaintext.
+	// enforce policy on any endpoint and is required for plaintext unless DialEndpoint is set.
 	// Use DialContext to check resolved addresses or enforce network policy.
 	ValidateEndpoint func(ctx context.Context, endpoint Endpoint) error
 
@@ -106,7 +106,7 @@ type Config struct {
 
 	PageSize      uint32 // Zero uses 500.
 	DisablePaging bool   // Always use an unpaged search.
-	Plaintext     bool   // Applies to ldap://. Requires Options.ValidateEndpoint.
+	Plaintext     bool   // Applies to ldap://. Requires Options.ValidateEndpoint or Options.DialEndpoint.
 	BinaryID      bool   // Encodes IDAttr values as hex. Implicit for objectGUID.
 }
 

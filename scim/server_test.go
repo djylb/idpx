@@ -3,6 +3,7 @@ package scim_test
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -159,6 +160,15 @@ func do(t *testing.T, h http.Handler, method, path, body string) (int, map[strin
 	return w.Code, m
 }
 
+func TestMaxBodyInt64(t *testing.T) {
+	t.Parallel()
+	d, _ := newServer()
+	h := http.StripPrefix("/scim/v2", &scim.Server{Directory: d, MaxBody: math.MaxInt64})
+	if code, _ := do(t, h, "POST", "Users", `{"userName":"sample"}`); code != http.StatusCreated {
+		t.Fatalf("create user: %d", code)
+	}
+}
+
 // TestUsers follows a client's user life cycle: filter probe, create,
 // conflict, PATCH with a string boolean and unmodelled attributes,
 // PATCH without a path, delete.
@@ -300,6 +310,7 @@ func TestPaging(t *testing.T) {
 		{"?startIndex=0&count=2", []string{"u0", "u1"}},
 		{"?startIndex=7&count=5", []string{"u6"}},
 		{"?startIndex=9", []string{}},
+		{"?startIndex=" + strconv.Itoa(math.MaxInt) + "&count=3", []string{}},
 		{"?count=-1", []string{}},
 		{`?filter=userName+eq+"U3"`, []string{"u3"}},
 		{`?filter=id+eq+"u5"`, []string{"u5"}},

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -123,7 +124,7 @@ func (q *req) body(v any) bool {
 		limit = DefaultMaxBody
 	}
 	rd := io.Reader(q.r.Body)
-	if limit > 0 {
+	if limit > 0 && limit < math.MaxInt64 {
 		rd = io.LimitReader(rd, limit+1)
 	}
 	b, err := io.ReadAll(rd)
@@ -1340,7 +1341,7 @@ func pageLimit(exact bool, skip, count, returned int) int {
 	case exact && count == 0:
 		limit = 1 // the total only
 	case exact && count > 0:
-		limit = skip + count - returned
+		limit = skip + min(count-returned, math.MaxInt-skip)
 	}
 	return limit
 }

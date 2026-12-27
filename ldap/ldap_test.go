@@ -387,6 +387,25 @@ func TestInterruptedRequestReleasesSlot(t *testing.T) {
 	}
 }
 
+func TestEndpointValidationCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dir, err := ldap.New(fixtureConfig(), serviceSecret, ldap.Options{
+		ValidateEndpoint: func(context.Context, ldap.Endpoint) error {
+			cancel()
+			return errDialRefused
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = dir.Connect(ctx)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, ldap.ErrDialTimeout) || !errors.Is(err, errDialRefused) {
+		t.Fatalf("validation cancellation: %v", err)
+	}
+}
+
 func TestDialFailureReleasesSlot(t *testing.T) {
 	t.Parallel()
 	refused := errDialRefused
@@ -416,7 +435,7 @@ func TestDialFailureReleasesSlot(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := dir.Connect(ctx); !errors.Is(err, context.Canceled) || !errors.Is(err, ldap.ErrUnavailable) {
+	if _, err := dir.Connect(ctx); !errors.Is(err, context.Canceled) || !errors.Is(err, ldap.ErrDialTimeout) || !errors.Is(err, ldap.ErrUnavailable) {
 		t.Fatalf("pending connect cancellation: %v", err)
 	}
 	if attempts != 2 {

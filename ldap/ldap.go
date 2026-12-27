@@ -144,7 +144,7 @@ func (d *Dir) ConnectService(ctx context.Context, primaryOnly bool) (*Conn, erro
 
 func (d *Dir) connectAny(ctx context.Context, endpoints []Endpoint) (*Conn, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, unavailable(err)
+		return nil, dialFailure(err)
 	}
 	if len(endpoints) == 0 {
 		return nil, ErrConfig
@@ -193,15 +193,21 @@ func (d *Dir) connect(ctx context.Context, ep Endpoint) (*Conn, error) {
 }
 
 func (d *Dir) validateEndpoint(ctx context.Context, ep Endpoint) *Error {
-	if validate := d.options.ValidateEndpoint; validate != nil {
-		if err := validate(ctx, ep); err != nil {
-			if ctx.Err() != nil || isContextError(err) {
-				return failure(ErrDialTimeout, ErrUnavailable, err)
-			}
-			return failure(ErrEndpointPolicy, ErrConfig, err)
-		}
+	validate := d.options.ValidateEndpoint
+	if validate == nil {
+		return nil
 	}
-	return nil
+	err := validate(ctx, ep)
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return failure(ErrDialTimeout, ErrUnavailable, errors.Join(ctxErr, err))
+	}
+	if isContextError(err) {
+		return failure(ErrDialTimeout, ErrUnavailable, err)
+	}
+	return failure(ErrEndpointPolicy, ErrConfig, err)
 }
 
 func dialFailure(err error) *Error {
