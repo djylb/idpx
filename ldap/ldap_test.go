@@ -57,7 +57,7 @@ func fixtureConfig() ldap.Config {
 	}
 }
 
-func TestNamingContexts(t *testing.T) {
+func TestDiscover(t *testing.T) {
 	t.Parallel()
 	const (
 		domain = "dc=example"
@@ -69,15 +69,18 @@ func TestNamingContexts(t *testing.T) {
 		bind        bool
 		searchFails bool
 		want        []string
+		schema      ldap.Schema
 	}{
 		{
 			name: "service bind with default first",
 			attrs: map[string][]string{
-				"DEFAULTNAMINGCONTEXT": {domain},
-				"namingContexts":       {other, "", domain, other},
+				"DEFAULTNAMINGCONTEXT":  {domain},
+				"namingContexts":        {other, "", domain, other},
+				"supportedCapabilities": {"1.2.840.113556.1.4.1670", "1.2.840.113556.1.4.800"},
 			},
-			bind: true,
-			want: []string{domain, other},
+			bind:   true,
+			want:   []string{domain, other},
+			schema: ldap.SchemaAD,
 		},
 		{
 			name:  "anonymous without a default",
@@ -99,11 +102,11 @@ func TestNamingContexts(t *testing.T) {
 			if !tc.bind {
 				cfg.BindDN, password, wantBinds = "", "", 0
 			}
-			got, err := ldap.NamingContexts(t.Context(), cfg, password, ldap.Options{
+			got, err := ldap.Discover(t.Context(), cfg, password, ldap.Options{
 				DialContext: dir.Dial, ValidateEndpoint: allowEndpoint,
 			})
-			if err != nil || got == nil || !slices.Equal(got, tc.want) {
-				t.Fatalf("NamingContexts = %v, %v, want %v", got, err, tc.want)
+			if err != nil || got.Bases == nil || !slices.Equal(got.Bases, tc.want) || got.Schema != tc.schema {
+				t.Fatalf("Discover = %v, %v, want %v %q", got, err, tc.want, tc.schema)
 			}
 			if dir.Binds(serviceDN) != wantBinds || dir.Binds("") != 0 {
 				t.Fatal("unexpected binds")
@@ -112,20 +115,20 @@ func TestNamingContexts(t *testing.T) {
 	}
 }
 
-func TestNamingContextsConnectionErrors(t *testing.T) {
+func TestDiscoverConnectionErrors(t *testing.T) {
 	t.Parallel()
 	cfg := fixtureConfig()
 	cfg.UserBase = ""
 	dir := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret})
 	t.Cleanup(dir.Wait)
 	options := ldap.Options{DialContext: dir.Dial, ValidateEndpoint: allowEndpoint}
-	if _, err := ldap.NamingContexts(t.Context(), cfg, "wrong", options); !errors.Is(err, ldap.ErrServiceCredentials) {
+	if _, err := ldap.Discover(t.Context(), cfg, "wrong", options); !errors.Is(err, ldap.ErrServiceCredentials) {
 		t.Fatalf("service bind error = %v", err)
 	}
 	options.DialContext = func(context.Context, string, string) (net.Conn, error) {
 		return nil, errDialRefused
 	}
-	if _, err := ldap.NamingContexts(t.Context(), cfg, serviceSecret, options); !errors.Is(err, ldap.ErrDialFailed) {
+	if _, err := ldap.Discover(t.Context(), cfg, serviceSecret, options); !errors.Is(err, ldap.ErrDialFailed) {
 		t.Fatalf("dial error = %v", err)
 	}
 }

@@ -10,34 +10,49 @@ import (
 	goldap "github.com/go-ldap/ldap/v3"
 )
 
-// NamingContexts reads the directory's advertised bases, with the default first.
-// If the root DSE cannot be read, it returns an empty list.
-func NamingContexts(ctx context.Context, cfg Config, bindPassword string, options Options) ([]string, error) {
+// Discovery is what a directory says of itself in its root DSE.
+type Discovery struct {
+	// Bases are the advertised naming contexts, the default one first.
+	Bases []string
+	// Schema is SchemaAD for Active Directory and servers compatible with it.
+	// It is empty when the directory does not identify itself.
+	Schema Schema
+}
+
+// Discover reads the root DSE of the configured directory. A directory whose
+// root DSE cannot be read yields an empty Discovery without an error.
+func Discover(ctx context.Context, cfg Config, bindPassword string, options Options) (Discovery, error) {
+	found := Discovery{Bases: []string{}}
 	dir, err := newDirectory(cfg, bindPassword, options)
 	if err != nil {
-		return nil, err
+		return found, err
 	}
 	conn, err := dir.ConnectService(ctx, false)
 	if err != nil {
-		return nil, err
+		return found, err
 	}
 	defer func() { _ = conn.Close() }()
 
-	attrs := []string{"defaultNamingContext", "namingContexts"}
-	root, err := conn.rootDSE(ctx, attrs)
-	bases := []string{}
-	if err != nil || root == nil {
-		return bases, nil
+	contexts := []string{"defaultNamingContext", "namingContexts"}
+	root, err := conn.rootDSE(ctx, append(slices.Clone(contexts), "supportedCapabilities"))
+	if err != nil {
+		return found, nil
 	}
-	for _, attr := range attrs {
+	for _, attr := range contexts {
 		for _, base := range root.GetEqualFoldAttributeValues(attr) {
-			if base != "" && !slices.Contains(bases, base) {
-				bases = append(bases, base)
+			if base != "" && !slices.Contains(found.Bases, base) {
+				found.Bases = append(found.Bases, base)
 			}
 		}
 	}
-	return bases, nil
+	if slices.Contains(root.GetEqualFoldAttributeValues("supportedCapabilities"), activeDirectoryOID) {
+		found.Schema = SchemaAD
+	}
+	return found, nil
 }
+
+// activeDirectoryOID is LDAP_CAP_ACTIVE_DIRECTORY_OID.
+const activeDirectoryOID = "1.2.840.113556.1.4.800"
 
 const domainScopeOID = "1.2.840.113556.1.4.1339"
 
@@ -62,13 +77,12 @@ func (c *Conn) directoryCapabilities(ctx context.Context) (*capabilities, error)
 		return nil, err
 	}
 	caps := &capabilities{}
-	if root != nil {
-		caps.readRootDSE(root)
-	}
+	caps.readRootDSE(root)
 	s.capabilities = caps
 	return caps, nil
 }
 
+// rootDSE returns an entry without attributes when the root DSE is not readable.
 func (c *Conn) rootDSE(ctx context.Context, attrs []string) (*goldap.Entry, error) {
 	res, err := c.searchRaw(ctx, "", goldap.ScopeBaseObject, 1, "(objectClass=*)", attrs, nil)
 	if err != nil && !errors.Is(err, ErrBaseNotFound) && !errors.Is(err, ErrInsufficientAccess) {
@@ -80,7 +94,7 @@ func (c *Conn) rootDSE(ctx context.Context, attrs []string) (*goldap.Entry, erro
 	if err == nil && res != nil && len(res.Entries) == 1 {
 		return res.Entries[0], nil
 	}
-	return nil, nil
+	return &goldap.Entry{}, nil
 }
 
 func (caps *capabilities) readRootDSE(root *goldap.Entry) {
