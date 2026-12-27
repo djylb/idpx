@@ -58,15 +58,19 @@ func New(cfg Config, bindPassword string, options Options) (*Dir, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	if err := validateGroupBase(cfg); err != nil {
+		return nil, err
+	}
+	return newDirectory(cfg, bindPassword, options)
+}
+
+func newDirectory(cfg Config, bindPassword string, options Options) (*Dir, error) {
 	if (cfg.BindDN == "") != (bindPassword == "") {
 		return nil, fmt.Errorf("%w: bind DN and password must both be set for a service bind", ErrConfig)
 	}
 	options, err := options.effective()
 	if err != nil {
 		return nil, err
-	}
-	if groupErr := validateGroupBase(cfg); groupErr != nil {
-		return nil, groupErr
 	}
 	endpoints, err := directoryEndpoints(cfg, options)
 	if err != nil {

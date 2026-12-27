@@ -10,6 +10,35 @@ import (
 	goldap "github.com/go-ldap/ldap/v3"
 )
 
+// NamingContexts reads the directory's advertised bases, with the default first.
+// If the root DSE cannot be read, it returns an empty list.
+func NamingContexts(ctx context.Context, cfg Config, bindPassword string, options Options) ([]string, error) {
+	dir, err := newDirectory(cfg, bindPassword, options)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dir.ConnectService(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	attrs := []string{"defaultNamingContext", "namingContexts"}
+	root, err := conn.rootDSE(ctx, attrs)
+	bases := []string{}
+	if err != nil || root == nil {
+		return bases, nil
+	}
+	for _, attr := range attrs {
+		for _, base := range root.GetEqualFoldAttributeValues(attr) {
+			if base != "" && !slices.Contains(bases, base) {
+				bases = append(bases, base)
+			}
+		}
+	}
+	return bases, nil
+}
+
 const domainScopeOID = "1.2.840.113556.1.4.1339"
 
 type capabilities struct {
@@ -26,22 +55,32 @@ func (c *Conn) directoryCapabilities(ctx context.Context) (*capabilities, error)
 	if s.capabilities != nil {
 		return s.capabilities, nil
 	}
-	res, err := c.searchRaw(ctx, "", goldap.ScopeBaseObject, 1, "(objectClass=*)",
-		[]string{"supportedControl", "defaultNamingContext", "rootDomainNamingContext", "configurationNamingContext"}, nil)
-	if err != nil && !errors.Is(err, ErrBaseNotFound) && !errors.Is(err, ErrInsufficientAccess) {
+	root, err := c.rootDSE(ctx, []string{
+		"supportedControl", "defaultNamingContext", "rootDomainNamingContext", "configurationNamingContext",
+	})
+	if err != nil {
 		return nil, err
 	}
 	caps := &capabilities{}
-	if res != nil {
-		if len(res.Referrals) > 0 {
-			return nil, failure(ErrReferral, ErrProviderResponse, nil)
-		}
-		if err == nil && len(res.Entries) == 1 {
-			caps.readRootDSE(res.Entries[0])
-		}
+	if root != nil {
+		caps.readRootDSE(root)
 	}
 	s.capabilities = caps
 	return caps, nil
+}
+
+func (c *Conn) rootDSE(ctx context.Context, attrs []string) (*goldap.Entry, error) {
+	res, err := c.searchRaw(ctx, "", goldap.ScopeBaseObject, 1, "(objectClass=*)", attrs, nil)
+	if err != nil && !errors.Is(err, ErrBaseNotFound) && !errors.Is(err, ErrInsufficientAccess) {
+		return nil, err
+	}
+	if res != nil && len(res.Referrals) > 0 {
+		return nil, failure(ErrReferral, ErrProviderResponse, nil)
+	}
+	if err == nil && res != nil && len(res.Entries) == 1 {
+		return res.Entries[0], nil
+	}
+	return nil, nil
 }
 
 func (caps *capabilities) readRootDSE(root *goldap.Entry) {

@@ -78,7 +78,7 @@ type Options struct {
 	Now            func() time.Time // Affects only TLS verification. Nil uses the system clock.
 }
 
-// Config describes a directory. URLs and UserBase are required. The zero
+// Config describes a directory. URLs are required, and New requires UserBase. The zero
 // value of the remaining fields uses secure transport and schema defaults.
 type Config struct {
 	URLs       []string

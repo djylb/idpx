@@ -57,6 +57,79 @@ func fixtureConfig() ldap.Config {
 	}
 }
 
+func TestNamingContexts(t *testing.T) {
+	t.Parallel()
+	const (
+		domain = "dc=example"
+		other  = "ou=other," + domain
+	)
+	for _, tc := range []struct {
+		name        string
+		attrs       map[string][]string
+		bind        bool
+		searchFails bool
+		want        []string
+	}{
+		{
+			name: "service bind with default first",
+			attrs: map[string][]string{
+				"DEFAULTNAMINGCONTEXT": {domain},
+				"namingContexts":       {other, "", domain, other},
+			},
+			bind: true,
+			want: []string{domain, other},
+		},
+		{
+			name:  "anonymous without a default",
+			attrs: map[string][]string{"namingContexts": {other}},
+			want:  []string{other},
+		},
+		{name: "no naming contexts"},
+		{name: "unreadable root DSE", searchFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret}, user(aliceLogin, ""))
+			dir.SetRootDSE(tc.attrs, false)
+			dir.FailSearch(tc.searchFails)
+			t.Cleanup(dir.Wait)
+			cfg := fixtureConfig()
+			cfg.UserBase, cfg.GroupBase, cfg.Groups = "", "", ldap.GroupsSearch
+			password, wantBinds := serviceSecret, 1
+			if !tc.bind {
+				cfg.BindDN, password, wantBinds = "", "", 0
+			}
+			got, err := ldap.NamingContexts(t.Context(), cfg, password, ldap.Options{
+				DialContext: dir.Dial, ValidateEndpoint: allowEndpoint,
+			})
+			if err != nil || got == nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("NamingContexts = %v, %v, want %v", got, err, tc.want)
+			}
+			if dir.Binds(serviceDN) != wantBinds || dir.Binds("") != 0 {
+				t.Fatal("unexpected binds")
+			}
+		})
+	}
+}
+
+func TestNamingContextsConnectionErrors(t *testing.T) {
+	t.Parallel()
+	cfg := fixtureConfig()
+	cfg.UserBase = ""
+	dir := ldaptest.New(ldaptest.Entry{DN: serviceDN, Password: serviceSecret})
+	t.Cleanup(dir.Wait)
+	options := ldap.Options{DialContext: dir.Dial, ValidateEndpoint: allowEndpoint}
+	if _, err := ldap.NamingContexts(t.Context(), cfg, "wrong", options); !errors.Is(err, ldap.ErrServiceCredentials) {
+		t.Fatalf("service bind error = %v", err)
+	}
+	options.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errDialRefused
+	}
+	if _, err := ldap.NamingContexts(t.Context(), cfg, serviceSecret, options); !errors.Is(err, ldap.ErrDialFailed) {
+		t.Fatalf("dial error = %v", err)
+	}
+}
+
 func adFixtureConfig(cfg ldap.Config) ldap.Config {
 	cfg = cfg.Effective()
 	cfg.Schema = ldap.SchemaAD
