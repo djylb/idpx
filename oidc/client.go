@@ -51,6 +51,7 @@ var (
 // Config describes an issuer and one registered relying party. Issuer and
 // ClientID are required for token operations. Discover and Check only need
 // Issuer. Authorization code flow also requires the registered RedirectURL.
+// An http Issuer permits http endpoints; an https Issuer requires https ones.
 // Do not mutate Scopes or ACR while requests using them are in progress.
 type Config struct {
 	Issuer       string
@@ -166,7 +167,7 @@ func isContextError(err error) bool {
 }
 
 func (t boundedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if !validHTTPS(r.URL) {
+	if !validWeb(r.URL) {
 		return nil, ErrProviderResponse
 	}
 	res, err := t.base.RoundTrip(r)
@@ -237,14 +238,22 @@ func httpError(ctx context.Context, err error) error {
 	return err
 }
 
-func validHTTPS(u *url.URL) bool {
-	return u.Scheme == "https" && u.Hostname() != "" && u.User == nil &&
+const (
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+)
+
+func validWeb(u *url.URL) bool {
+	return (u.Scheme == schemeHTTPS || u.Scheme == schemeHTTP) && u.Hostname() != "" && u.User == nil &&
 		u.Fragment == "" && u.Opaque == ""
 }
 
-func parseHTTPS(raw string) *url.URL {
+// parseWeb parses an endpoint of issuer: https, or http too when the
+// configured issuer is an http URL itself.
+func parseWeb(raw, issuer string) *url.URL {
 	u, err := url.Parse(raw)
-	if err != nil || strings.Contains(raw, "#") || !validHTTPS(u) {
+	if err != nil || strings.Contains(raw, "#") || !validWeb(u) ||
+		u.Scheme == schemeHTTP && !strings.HasPrefix(strings.ToLower(issuer), "http:") {
 		return nil
 	}
 	return u
@@ -276,9 +285,9 @@ func readOKResponse(hc *http.Client, req *http.Request) ([]byte, http.Header, er
 }
 
 func checkIssuer(issuer string) error {
-	u := parseHTTPS(issuer)
+	u := parseWeb(issuer, issuer)
 	if u == nil || u.RawQuery != "" || u.ForceQuery {
-		return fmt.Errorf("%w: issuer must be an HTTPS URL without credentials, query or fragment", ErrConfig)
+		return fmt.Errorf("%w: issuer must be an HTTP or HTTPS URL without credentials, query or fragment", ErrConfig)
 	}
 	return nil
 }
@@ -405,7 +414,7 @@ func (c *Client) loadProvider(ctx context.Context, issuer string, previous *prov
 	if doc.Issuer != issuer {
 		return nil, fmt.Errorf("%w: discovery issuer mismatch", ErrProviderResponse)
 	}
-	if err := validateDiscovery(doc.Discovery); err != nil {
+	if err := validateDiscovery(doc.Discovery, issuer); err != nil {
 		return nil, err
 	}
 	next := &provider{meta: doc.Discovery, expires: c.options.Now().Add(c.options.DiscoveryTTL)}
@@ -417,10 +426,10 @@ func (c *Client) loadProvider(ctx context.Context, issuer string, previous *prov
 	return next, nil
 }
 
-func validateDiscovery(doc Discovery) error {
-	auth := parseHTTPS(doc.AuthURL)
-	if auth == nil || parseHTTPS(doc.TokenURL) == nil || parseHTTPS(doc.JWKSURL) == nil {
-		return fmt.Errorf("%w: missing or non-HTTPS discovery endpoint", ErrProviderResponse)
+func validateDiscovery(doc Discovery, issuer string) error {
+	auth := parseWeb(doc.AuthURL, issuer)
+	if auth == nil || parseWeb(doc.TokenURL, issuer) == nil || parseWeb(doc.JWKSURL, issuer) == nil {
+		return fmt.Errorf("%w: missing or insecure discovery endpoint", ErrProviderResponse)
 	}
 	query, err := url.ParseQuery(auth.RawQuery)
 	if err != nil {
@@ -431,7 +440,7 @@ func validateDiscovery(doc Discovery) error {
 		return fmt.Errorf("%w: authorization endpoint includes a reserved request parameter", ErrProviderResponse)
 	}
 	for _, endpoint := range []string{doc.UserInfoURL, doc.EndSessionURL, doc.RevocationURL, doc.DeviceAuthorizationURL} {
-		if endpoint != "" && parseHTTPS(endpoint) == nil {
+		if endpoint != "" && parseWeb(endpoint, issuer) == nil {
 			return fmt.Errorf("%w: invalid optional discovery endpoint", ErrProviderResponse)
 		}
 	}

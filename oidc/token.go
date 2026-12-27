@@ -66,7 +66,7 @@ func checkCodeFlow(ctx context.Context, cfg Config, request AuthRequest) error {
 func checkRedirectURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || !u.IsAbs() || u.User != nil || u.Fragment != "" || strings.Contains(raw, "#") ||
-		((u.Scheme == "http" || u.Scheme == "https") && u.Hostname() == "") {
+		((u.Scheme == schemeHTTP || u.Scheme == schemeHTTPS) && u.Hostname() == "") {
 		return fmt.Errorf("%w: an absolute redirect URL without credentials or fragment is required", ErrConfig)
 	}
 	return nil

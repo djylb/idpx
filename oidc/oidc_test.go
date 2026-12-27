@@ -2,6 +2,10 @@ package oidc_test
 
 import (
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -178,12 +182,27 @@ func TestUnknownKidRateLimited(t *testing.T) {
 	}
 }
 
-func TestHTTPSOnly(t *testing.T) {
+func TestIssuerScheme(t *testing.T) {
 	t.Parallel()
-	_, c, _, cfg := setup(t)
-	cfg.Issuer = "http://idp.example"
-	if _, err := c.Discover(t.Context(), cfg); err == nil {
-		t.Fatal("http issuer fetched")
+	const secure, plain = "https://idp.example", "http://idp.example"
+	for _, row := range []struct {
+		issuer, endpoint string
+		want             error
+	}{
+		{secure, secure, nil},
+		{plain, plain, nil},
+		{plain, secure, nil},
+		{secure, plain, oidc.ErrProviderResponse},
+		{"ftp://idp.example", secure, oidc.ErrConfig},
+	} {
+		c := oidc.New(oidc.Options{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			body := fmt.Sprintf(`{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"jwks_uri":%q}`,
+				row.issuer, secure+"/auth", row.endpoint+"/token", secure+"/jwks")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})})
+		if _, err := c.Discover(t.Context(), oidc.Config{Issuer: row.issuer, ClientID: testClient}); !errors.Is(err, row.want) {
+			t.Errorf("issuer %s, endpoint %s: %v", row.issuer, row.endpoint, err)
+		}
 	}
 }
 

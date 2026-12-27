@@ -23,8 +23,9 @@ need a password hash and not this library.
 
 What sets it apart from putting protocol libraries together:
 
-- Every sign-in uses PKCE, a nonce and HTTPS, and there is no switch to turn them
-  off.
+- Every sign-in uses PKCE and a nonce, and there is no switch to turn them off.
+  A provider at an `https` address is only ever asked over HTTPS; an `http`
+  address works for a provider in your own network.
 - Signing keys are cached and renewed when the provider changes them. A short
   outage of the provider does not stop logins.
 - LDAP covers what directories do differently: nested groups, groups with
